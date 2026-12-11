@@ -46,9 +46,30 @@ Values in the 'control' - channel have to be set with ack=false to trigger an ac
 - (copilot) Adapter requires admin >= 7.7.22 now
 - (copilot) Adapter requires js-controller >= 6.0.11 now
 - (copilot) Adapter requires admin >= 7.6.17 now
-
-### 0.4.2 alpha 12 (2026-11-15)
--   (Willi-Wunder) Bug fixes
+- (Willi-Wunder) Connection: every request has a timeout (default 15 s), so a silent RS232-LAN converter can no longer block the adapter
+- (Willi-Wunder) Connection: all requests (poll cycle and control commands) run strictly one after another with a pause of 2 s between two requests (hidden setting `requestGap`); no more overlapping connections to the converter
+- (Willi-Wunder) Connection: a poll request without answer is repeated once after 10 s (hidden setting `retryDelay`); if the repetition fails too, the rest of the cycle is skipped and read again with the next poll
+- (Willi-Wunder) Connection: the settings (2100, 3405, 3505, 3400, 3200) are read only every 5th poll cycle (hidden setting `settingsEvery`), the live values (1800) in every cycle; after a failed settings read they are read again in the next cycle
+- (Willi-Wunder) Connection: connection problems no longer restart the whole instance, only the connection is reset
+- (Willi-Wunder) Connection: a lock is only reset if no connection has been open for 30 s; before, waiting commands could kill a request that was still being sent (controller error 779 'Befehlsverarbeitung unvollständig')
+- (Willi-Wunder) `info.connection` turns true only after a complete 1800 data set and false only after three failed main requests (1800) in a row or connection errors, so scripts listening to it are triggered only by real outages
+- (Willi-Wunder) Commands: changing the heating curve (AbwRLs, EndpunktHK, ParaVHK, NachtAbs) or the hysteresis (HystBWs, HystHKs) sent an incomplete data set (`3401;;20`), which the controller answered with error 779. The adapter now reads the current values first and writes them back with the changed value; if the read fails nothing is written and a warning is logged
+- (Willi-Wunder) Commands: set values must be numbers within the limits of the controller, anything else is rejected with a warning and not sent: hot water target 30 - 65 °C and hot water hysteresis 1 - 30 K in whole degrees, heating hysteresis 0.5 - 3 K in 0.5 steps; decimal values are rounded to tenths
+- (Willi-Wunder) Commands: at start, range, step, unit and name of `control.BWs`, `control.HystBWs` and `control.HystHKs` are updated in existing installations
+- (Willi-Wunder) Commands: the hot water target is repeated at most 3 times if the controller reports a different value (was: endless repetition)
+- (Willi-Wunder) Log: a timeout names the request (e.g. 'Abfrage 2100') and tells whether the converter could not be reached or was connected but the Luxtronik did not answer; a first miss that is repeated successfully is only logged at debug level
+- (Willi-Wunder) Log: longer outages are reported once, further messages are collected (summary every 15 minutes at most), the end is reported with its duration
+- (Willi-Wunder) Log: control commands are logged with their sender ('Steuerbefehl control.BWs = 47 (von system.adapter.javascript.0)') and every data set written to the controller ('Schreibe an Luxtronik: ...'), so unexpected changes can be traced
+- (Willi-Wunder) Log: no misleading warnings ('unvollständiger Datensatz ...') when the adapter is stopped during a request; removed the message 'ack is not set!' that was shown for every control command
+- (Willi-Wunder) Fixed typo `adapterl` (8 places): reading a missing state threw a ReferenceError inside a callback and could crash the adapter
+- (Willi-Wunder) Fixed wrong error counter for data set 3200 and wrong log texts for the hysteresis
+- (Willi-Wunder) Timers are cleared on unload; an invalid port is reported instead of crashing
+- (Willi-Wunder) Settings (`temperaturen.einstellungen.*`, `heizkurve.*`) are only written when the value changes. Before, the read before a set command wrote the old value again, so a confirmation that waits for this state (e.g. telegram-menu `foreignId`) reported the old value
+- (Willi-Wunder) Log: a settings request (2100, 3200, 3400, 3405, 3505) without answer is only logged at debug level; a warning is logged if a settings data set could not be read for 15 minutes, and an info when it is read again. Missing answers of the live request (1800) are still warnings
+- (Willi-Wunder) Settings requests without answer no longer reset the connection ("mehrfach unvollständiger Datensatz"); they are simply read again with the next cycle
+- (Willi-Wunder) New states `info.timeouts_heute`, `info.timeouts_gestern` and `info.letzter_timeout` count the requests the Luxtronik did not answer
+- (Willi-Wunder) Hot water target (`control.BWs`): if the Luxtronik does not answer the write command or answers incompletely, the value is now repeated up to 3 times every 10 s and a warning is logged if it still fails. Before, the value was silently dropped (an incomplete answer even raised a TypeError), so the target could stay at the old value
+- (Willi-Wunder) Added resilience tests with a mock converter (`test/testConnectionResilience.js`)
 
 ### 0.4.2 (2024-11-08)
 

@@ -45,8 +45,348 @@ var pollfunction = false;
 var warteauf = "";
 var clientconnectionerror = 0;
 var lastsetbws;
+var bwretry = 0; // retries of the hot water target command (limited)
 
 let polling;
+
+// --- connection handling ---------------------------------------------------
+let unloaded = false;
+let activeSocket = null;
+let pollQueue = [];
+let runnerTimer = null;
+const timers = new Set();
+
+// setTimeout that is tracked (cleared on unload) and never throws uncaught
+function later(fn, ms) {
+  const t = setTimeout(function() {
+    timers.delete(t);
+    if (unloaded) return;
+    try {
+      fn();
+    } catch (e) {
+      adapter.log.warn('Timer-Fehler: ' + e);
+    }
+  }, ms);
+  timers.add(t);
+  return t;
+}
+
+// ---- statistics of unanswered requests and quiet handling of the settings requests ----
+const SETTINGS_REQUESTS = ['2100', '3200', '3400', '3405', '3505'];
+const SETTINGS_WARN_MIN = 15; // warn when a settings data set could not be read for so many minutes
+const settingsMissSince = {}; // first unanswered request of a settings data set (0 = last read was fine)
+const settingsWarned = {};
+let timeoutsToday = 0;
+let timeoutsDay = null; // day (YYYY-MM-DD) the counter belongs to
+
+function dayString(d) {
+  return d.getFullYear() + '-' + ('0' + (d.getMonth() + 1)).slice(-2) + '-' + ('0' + d.getDate()).slice(-2);
+}
+// move the counter of the previous day to info.timeouts_gestern at the first event / poll of a new day
+function rolloverTimeouts() {
+  const today = dayString(new Date());
+  if (timeoutsDay === null) {
+    timeoutsDay = today;
+    return;
+  }
+  if (timeoutsDay !== today) {
+    adapter.setState('info.timeouts_gestern', timeoutsToday, true);
+    timeoutsToday = 0;
+    timeoutsDay = today;
+    adapter.setState('info.timeouts_heute', 0, true);
+  }
+}
+function countTimeout(req) {
+  rolloverTimeouts();
+  timeoutsToday++;
+  adapter.setState('info.timeouts_heute', timeoutsToday, true);
+  const d = new Date();
+  const stamp = ('0' + d.getDate()).slice(-2) + '.' + ('0' + (d.getMonth() + 1)).slice(-2) + '. ' +
+    ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2);
+  adapter.setState('info.letzter_timeout', stamp + ' - ' + req, true);
+}
+function settingsMissed(req, msg) {
+  if (!settingsMissSince[req]) settingsMissSince[req] = Date.now();
+  const ms = Date.now() - settingsMissSince[req];
+  if (!settingsWarned[req] && ms >= SETTINGS_WARN_MIN * 60000) {
+    settingsWarned[req] = true;
+    commWarn('Einstellungen ' + req + ' konnten seit ' + Math.round(ms / 60000) + ' Minuten nicht gelesen werden (' + msg + ')');
+  } else {
+    adapter.log.debug(msg);
+  }
+}
+function settingsRead(req) {
+  if (settingsWarned[req]) adapter.log.info('Einstellungen ' + req + ' werden wieder gelesen');
+  settingsMissSince[req] = 0;
+  settingsWarned[req] = false;
+}
+// create the statistics states (existing installations) and continue the counter of today after a restart
+function initTimeoutStates(callback) {
+  const defs = {
+    'info.timeouts_heute': {name: 'Abfragen ohne Antwort heute', type: 'number', role: 'value', def: 0},
+    'info.timeouts_gestern': {name: 'Abfragen ohne Antwort gestern', type: 'number', role: 'value', def: 0},
+    'info.letzter_timeout': {name: 'Letzte Abfrage ohne Antwort (Zeit - Abfrage)', type: 'string', role: 'text', def: ''}
+  };
+  let open = Object.keys(defs).length;
+  Object.keys(defs).forEach(function(id) {
+    const c = Object.assign({read: true, write: false}, defs[id]);
+    adapter.setObjectNotExists(id, {type: 'state', common: c, native: {}}, function() {
+      if (--open === 0) {
+        adapter.getState('info.timeouts_heute', function(err, st) {
+          timeoutsDay = dayString(new Date());
+          if (st && st.ts && dayString(new Date(st.ts)) === timeoutsDay) {
+            timeoutsToday = parseInt(st.val, 10) || 0;
+          } else {
+            timeoutsToday = 0;
+            if (st && st.ts) adapter.setState('info.timeouts_gestern', parseInt(st.val, 10) || 0, true);
+            adapter.setState('info.timeouts_heute', 0, true);
+          }
+          if (callback) callback();
+        });
+      }
+    });
+  });
+}
+
+// Socket with idle timeout and hard limit, so a request can never hang forever
+function createSocket() {
+  const s = new net.Socket();
+  const idle = parseInt(adapter.config.socketTimeout, 10) || 15000;
+  let hadError = false;
+  let connected = false;
+  let timedOut = false;
+  const pollFn = pollStepFn; // set if this socket belongs to a step of the poll cycle
+  pollStepFn = null;
+  s.setTimeout(idle);
+  s.on('connect', function() {
+    connected = true;
+    // every data set that is written to the controller is logged (so unexpected changes can be traced).
+    // Installed here because net.Socket resets its write method when connecting.
+    const rawWrite = s.write;
+    s.write = function(data) {
+      const line = String(data).trim();
+      if (/^(2101|2701|3201|3401|3406|3501|3506);/.test(line)) adapter.log.info('Schreibe an Luxtronik: ' + line);
+      return rawWrite.apply(s, arguments);
+    };
+  });
+  s.on('timeout', function() {
+    timedOut = true;
+    const req = 'Abfrage ' + String(warteauf).replace('callluxtronik', '') + ': ';
+    const msg = connected
+      ? req + 'Converter verbunden, aber keine (vollständige) Antwort der Luxtronik (Timeout ' + idle + ' ms, ' + datastring.length + ' Zeichen empfangen), Verbindung wird geschlossen'
+      : req + 'Keine Verbindung zum Converter möglich (Timeout ' + idle + ' ms), Verbindung wird geschlossen';
+    const reqNo = String(warteauf).replace('callluxtronik', '');
+    countTimeout(reqNo);
+    if (pollFn && !pollRetried) {
+      adapter.log.debug(msg + ' - wird einmal wiederholt'); // first miss of a poll request: only a warning if the repetition fails too
+    } else if (SETTINGS_REQUESTS.indexOf(reqNo) >= 0) {
+      settingsMissed(reqNo, msg); // settings: warning only if they could not be read several cycles in a row
+    } else if (outageSince) {
+      adapter.log.debug(msg);
+    } else {
+      adapter.log.warn(msg);
+    }
+    s.destroy();
+  });
+  const hard = setTimeout(function() {
+    if (!s.destroyed) {
+      adapter.log.warn('Anfrage dauert zu lange, Verbindung wird geschlossen');
+      s.destroy();
+    }
+  }, idle * 3);
+  s.on('error', function() { hadError = true; });
+  s.on('close', function() {
+    clearTimeout(hard);
+    lastCloseAt = Date.now();
+    if (activeSocket === s) activeSocket = null;
+    if (hadError || (timedOut && String(warteauf) === 'callluxtronik1800')) {
+      // only the main request (1800) and connection errors count; a missing answer of a later request does not
+      commFailures++;
+      if (commFailures >= 3) {
+        setConnected(false);
+        if (!outageSince) {
+          outageSince = Date.now();
+          lastOutageSummary = outageSince;
+          adapter.log.warn('Die Luxtronik antwortet nicht (mehrere Hauptabfragen in Folge ohne Antwort). Weitere Meldungen dazu erscheinen nur noch gesammelt.');
+        } else if (Date.now() - lastOutageSummary >= 900000) {
+          lastOutageSummary = Date.now();
+          adapter.log.warn('Die Luxtronik antwortet seit ' + Math.round((Date.now() - outageSince) / 60000) + ' Minuten nicht.');
+        }
+      }
+    }
+    if (timedOut && pollFn && !pollRetried) {
+      // a single missing answer is often temporary: repeat the request once before giving up on the cycle
+      pollRetried = true;
+      pollQueue.unshift(pollFn);
+      adapter.log.debug('Abfrage wird in ' + retryDelay() + ' ms einmal wiederholt');
+      scheduleRunNext(retryDelay()); // give the controller time to recover instead of asking again after the short gap
+      return;
+    } else if (timedOut && pollQueue.length) {
+      // device is not answering: do not wait for the remaining requests of this cycle, try again with the next poll
+      adapter.log.debug('Abfragezyklus abgebrochen (' + pollQueue.length + ' Abfragen übersprungen)');
+      pollQueue = [];
+      pollfunction = false;
+      settingsAge = Infinity; // settings were not (completely) read: read them again in the next cycle
+    }
+    if (pollQueue.length) scheduleRunNext(requestGap());
+  });
+  activeSocket = s;
+  return s;
+}
+
+// ---- commands that consist of several requests (read - write - read) ----------------------------
+let txBusy = false;
+let lastCloseAt = 0; // time the last socket was closed
+let commFailures = 0; // failed main requests (1800) / connection errors since the last complete 1800 data set
+let connectionState = null; // last value written to info.connection
+let outageSince = 0; // start of a longer outage of the controller (0 = none); during an outage messages are collected
+let lastOutageSummary = 0;
+// warning that is only a debug message during an outage (otherwise the log is flooded every minute)
+function commWarn(msg) {
+  if (outageSince) adapter.log.debug(msg);
+  else adapter.log.warn(msg);
+}
+// info.connection only turns false after repeated failures: a single missing answer must not make scripts
+// that listen to this state jump (every change used to trigger them)
+function setConnected(value) {
+  if (connectionState === value) return;
+  connectionState = value;
+  adapter.setState('info.connection', value, true);
+}
+let pollStepFn = null; // poll step that is just starting (taken over by createSocket)
+let pollRetried = false; // the timed out request of this poll cycle was already repeated once
+// pause between two requests to the controller (ms); can be set with adapter.config.requestGap
+function requestGap() {
+  const g = parseInt(adapter.config.requestGap, 10);
+  return g >= 0 ? g : 2000;
+}
+// pause before a timed out poll request is repeated (ms); can be set with adapter.config.retryDelay
+function retryDelay() {
+  const r = parseInt(adapter.config.retryDelay, 10);
+  return r >= 0 ? r : 10000;
+}
+// the settings (2100, 3405, 3505, 3400, 3200) change rarely: read them only every n-th poll cycle
+// (default 5); the live values (1800) are read in every cycle. Can be set with adapter.config.settingsEvery
+function settingsEvery() {
+  const n = parseInt(adapter.config.settingsEvery, 10);
+  return n >= 1 ? n : 5;
+}
+let settingsAge = Infinity; // poll cycles since the settings were last requested (Infinity = read in next cycle)
+// last step of a poll cycle that only reads the live values
+function endLivePoll() {
+  pollStepFn = null;
+  pollfunction = false;
+  clientconnection = false;
+}
+function gapPassed() {
+  return Date.now() - lastCloseAt >= requestGap();
+}
+let lastData3400 = null; // last COMPLETE 3400 data set (heating curve), set by callluxtronik3400
+let lastData2100 = null; // last COMPLETE 2100 data set (hysteresis), set by callluxtronik2100
+
+function isBusy() {
+  return clientconnection === true || activeSocket !== null || txBusy;
+}
+
+// Runs the steps one after the other. A step starts the next socket request only after the previous one
+// is closed, and nothing else (poll, other commands) may use the connection in between.
+function runTx(name, steps) {
+  txBusy = true;
+  const next = function() {
+    if (unloaded) {
+      txBusy = false;
+      return;
+    }
+    if (clientconnection === true || activeSocket || !gapPassed()) { // previous request still open / pause not over
+      later(next, 200);
+      return;
+    }
+    const step = steps.shift();
+    if (!step) {
+      txBusy = false;
+      return;
+    }
+    try {
+      step();
+    } catch (e) {
+      adapter.log.warn(name + ' - Fehler: ' + e);
+      steps.length = 0;
+    }
+    later(next, 200);
+  };
+  next();
+}
+
+// start a follow-up request as soon as the connection is free (instead of after a fixed time)
+function whenFree(fn, ms) {
+  later(function wait() {
+    if (isBusy() || pollQueue.length) {
+      later(wait, 500);
+      return;
+    }
+    fn();
+  }, ms);
+}
+// -------------------------------------------------------------------------------------------------
+
+// A waiting poll/command may only reset the lock if it is really stale: no socket is open and no poll cycle
+// is running. (Every socket has a timeout, so a healthy request always ends on its own. A shared counter that
+// several waiting commands increased used to kill requests that were still running.)
+let staleSince = 0;
+function checkStaleLock() {
+  if (activeSocket || pollQueue.length || txBusy) {
+    staleSince = 0;
+    return;
+  }
+  if (!staleSince) {
+    staleSince = Date.now();
+    return;
+  }
+  if (Date.now() - staleSince > 30000) {
+    staleSince = 0;
+    adapter.log.warn('Sperre ohne aktive Verbindung, wird zurückgesetzt');
+    restartAdapter();
+  }
+}
+
+function scheduleRunNext(ms) {
+  if (runnerTimer || unloaded) return;
+  runnerTimer = later(function() {
+    runnerTimer = null;
+    runNextPoll();
+  }, ms);
+}
+
+function runNextPoll() {
+  if (unloaded || pollQueue.length === 0) return;
+  if (activeSocket || txBusy || !gapPassed()) { // previous request / command still running or pause not over
+    scheduleRunNext(200);
+    return;
+  }
+  pollStepFn = pollQueue.shift();
+  pollStepFn();
+}
+
+function shutdown() {
+  unloaded = true;
+  if (polling) {
+    clearInterval(polling);
+    polling = null;
+  }
+  timers.forEach(function(t) { clearTimeout(t); });
+  timers.clear();
+  pollQueue = [];
+  if (activeSocket) {
+    try {
+      // no further processing of a half-finished request while stopping
+      activeSocket.removeAllListeners();
+      activeSocket.on('error', function() { /* ignore */ });
+      activeSocket.destroy();
+    } catch (e) { /* ignore */ }
+    activeSocket = null;
+  }
+}
+// ----------------------------------------------------------------------------
 
 function startAdapter(options) {
   options = options || {};
@@ -60,7 +400,7 @@ function startAdapter(options) {
   // when adapter shuts down
   adapter.on('unload', function(callback) {
     try {
-      clearTimeout(polling);
+      shutdown();
       adapter.log.info('[END] Stopping luxtronik adapter...');
       adapter.setState('info.connection', false, true);
       callback();
@@ -83,10 +423,11 @@ function startAdapter(options) {
       adapter.log.debug('stateChange ' + id + ' ' + JSON.stringify(state));
       //adapter.log.debug("Adapter=" + adapter.toString());
 
-      if (!id || state.ack) return; // Ignore acknowledged state changes or error states
+      if (!id || !state || state.ack) return; // Ignore acknowledged state changes or error states
       instance = id.substring(0, adapter.namespace.length);
       adapter.log.debug("Instanz: " + instance);
       id = id.substring(adapter.namespace.length + 1); // remove instance name and id
+      adapter.log.info('Steuerbefehl ' + id + ' = ' + state.val + ' (von ' + (state.from || 'unbekannt') + ')');
       state = state.val;
       adapter.log.debug("id=" + id);
 
@@ -95,7 +436,7 @@ function startAdapter(options) {
 
       // you can use the ack flag to detect if it is status (true) or command (false)
       if (state && !state.ack) {
-        adapter.log.info('ack is not set!');
+        adapter.log.debug('Steuerbefehl empfangen: ' + id);
       }
     } catch (e) {
       adapter.log.debug("Fehler Befehlsauswertung: " + e);
@@ -123,7 +464,12 @@ function startAdapter(options) {
       adapter.log.info('[START] Starting luxtronik adapter');
       instance = adapter.namespace.toString()
       adapter.log.debug("Instanz " + instance + " gestartet");
-      adapter.setState('info.connection', true, true);
+      unloaded = false;
+      commFailures = 0;
+      outageSince = 0;
+      settingsAge = Infinity;
+      connectionState = false;
+      adapter.setState('info.connection', false, true);
       main();
     } else adapter.log.warn('[START] No IP-address set');
   });
@@ -134,57 +480,109 @@ function startAdapter(options) {
 function main() {
   // Vars
   deviceIpAdress = adapter.config.host;
-  port = adapter.config.port;
+  port = parseInt(adapter.config.port, 10);
+  if (!(port > 0 && port < 65536)) {
+    adapter.log.error('[START] Invalid port: ' + adapter.config.port);
+    return;
+  }
 
 
   const pollingTime = adapter.config.pollInterval || 300000;
   adapter.log.debug('[INFO] Configured polling interval: ' + pollingTime);
   adapter.log.debug('[START] Started Adapter with: ' + adapter.config.host);
 
+  initTimeoutStates();
   pollluxtronik();
 
   if (!polling) {
-    polling = setTimeout(function repeat() { // poll states every [30] seconds
-      pollluxtronik(); //DATAREQUEST;
-      setTimeout(repeat, pollingTime);
-    }, pollingTime);
+    // tracked interval (is cleared on unload)
+    polling = setInterval(function() {
+      if (!unloaded) pollluxtronik();
+    }, Math.max(parseInt(pollingTime, 10) || 300000, 10000));
   } // endIf
 
   // all states changes inside the adapters namespace are subscribed
   adapter.subscribeStates('control.*');
+  updateControlObjects();
 
 } // endMain
 
 function pollluxtronik() {
-  if (clientconnection == true) {
+  rolloverTimeouts();
+  if (isBusy()) {
     adapter.log.debug("warte auf " + warteauf);
-    clientconnectionerror++;
-    if (clientconnectionerror > 3) {
-      adapter.log.warn("Verbindungsprobleme, starte Adapter neu");
-      restartAdapter();
-    }
+    checkStaleLock();
     adapter.log.debug("Daten werden mit nächstem Polling gelesen");
-    //setTimeout(pollluxtronik, 5000);
+    //later(pollluxtronik, 5000);
 
   } else {
     clientconnectionerror = 0;
     pollfunction = true;
-    callluxtronik1800();
-    setTimeout(callluxtronik2100, 2000);
-    setTimeout(callluxtronik3405, 4000);
-    setTimeout(callluxtronik3505, 6000);
-    setTimeout(callluxtronik3400, 8000);
-    setTimeout(callluxtronik3200, 10000);
+    // strictly sequential: next request starts only after the previous socket is closed
+    pollRetried = false;
+    if (settingsAge >= settingsEvery()) {
+      settingsAge = 0;
+      pollQueue = [callluxtronik1800, callluxtronik2100, callluxtronik3405, callluxtronik3505, callluxtronik3400, callluxtronik3200];
+    } else {
+      settingsAge++;
+      pollQueue = [callluxtronik1800, endLivePoll];
+    }
+    runNextPoll();
   }
 } //endPollluxtronik
 
+// numeric set values are sent in tenths of a degree; reject anything that is not a number
+const NUMERIC_CONTROLS = ["control.BWs", "control.NachtAbs", "control.ParaVHK", "control.EndpunktHK", "control.AbwRLs", "control.HystBWs", "control.HystHKs"];
+// limits of the controller (manual Luxtronic / settings program): range and step of the values
+const CONTROL_LIMITS = {
+  "control.BWs": {min: 30, max: 65, step: 1, unit: "°C", label: "Warmwassertemperatur SOLL (30 - 65, +/-1)"}, // hot water target: whole degrees only
+  "control.HystBWs": {min: 1, max: 30, step: 1, unit: "°K", label: "Hysterese Brauchwasser Soll (1 - 30, +/-1)"}, // hysteresis hot water: whole degrees only
+  "control.HystHKs": {min: 0.5, max: 3, step: 0.5, unit: "°K", label: "Hysterese Heizkreis SOLL (0.5 - 3, +/-0.5)"} // hysteresis heating (HR)
+};
+
+// Existing installations keep the objects they were created with. Bring range, step, unit and name of the
+// controls with known limits in line with the controller (only if something differs).
+function updateControlObjects() {
+  Object.keys(CONTROL_LIMITS).forEach(function(id) {
+    const lim = CONTROL_LIMITS[id];
+    adapter.getObject(id, function(err, obj) {
+      if (err || !obj || !obj.common) return;
+      const c = obj.common;
+      if (c.min === lim.min && c.max === lim.max && c.step === lim.step && c.unit === lim.unit && c.name === lim.label) return;
+      adapter.extendObject(id, {common: {name: lim.label, min: lim.min, max: lim.max, step: lim.step, unit: lim.unit}});
+    });
+  });
+}
+function toTenths(value, id) {
+  const n = Number(value);
+  if (value === null || value === "" || typeof value === "boolean" || !Number.isFinite(n)) {
+    adapter.log.warn("Ungültiger Wert für " + id + ": " + value + " - Befehl wird nicht gesendet");
+    return null;
+  }
+  const lim = CONTROL_LIMITS[id];
+  if (lim) {
+    const steps = n / lim.step;
+    if (n < lim.min || n > lim.max || Math.abs(steps - Math.round(steps)) > 1e-9) {
+      adapter.log.warn("Ungültiger Wert für " + id + ": " + value + " (erlaubt: " + lim.min + " bis " + lim.max + " in Schritten von " + lim.step + ") - Befehl wird nicht gesendet");
+      return null;
+    }
+  }
+  return Math.round(n * 10);
+}
+
 function controlluxtronik(id, state) {
   try {
+    let tenths = null;
+    if (NUMERIC_CONTROLS.indexOf(id) >= 0) {
+      tenths = toTenths(state, id);
+      if (tenths === null) return;
+    }
     switch (id) {
       case "control.BWs":
         adapter.log.debug("Setze Warmwasser-Soll auf: " + state);
-        lastsetbws = state * 10;
-        controlbws(state * 10);
+        bwretry = 0;
+        lastsetbws = tenths;
+        controlbws(tenths);
         break;
 
       case "control.ModusWW":
@@ -199,32 +597,32 @@ function controlluxtronik(id, state) {
 
       case "control.NachtAbs":
         adapter.log.debug("Setze Nachtabsenkung auf: " + state + "°C");
-        controlnachtabs(state * 10);
+        controlnachtabs(tenths);
         break;
 
       case "control.ParaVHK":
         adapter.log.debug("Setze Parallelverschiebung Heizkurve auf: " + state + "°C");
-        controlparavhk(state * 10);
+        controlparavhk(tenths);
         break;
 
       case "control.EndpunktHK":
         adapter.log.debug("Setze Endpunkt Heizkurve auf: " + state + "°C");
-        controlendpunkthk(state * 10);
+        controlendpunkthk(tenths);
         break;
 
       case "control.AbwRLs":
         adapter.log.debug("Setze Abweichung Rücklauf SOLL auf: " + state + "°C");
-        controlabwrls(state * 10);
+        controlabwrls(tenths);
         break;
 
       case "control.HystBWs":
-        adapter.log.debug("Setze Hystere Brauchwasser auf: " + state + "°C");
-        controlhystbw(state * 10);
+        adapter.log.debug("Setze Hysterese Brauchwasser auf: " + state + "°C");
+        controlhystbw(tenths);
         break;
 
       case "control.HystHKs":
-        adapter.log.debug("Setze Hystere Brauchwasser auf: " + state + "°C");
-        controlhysthk(state * 10);
+        adapter.log.debug("Setze Hysterese Heizung auf: " + state + "°C");
+        controlhysthk(tenths);
         break;
 
       case "control.SchaltzWoBW.senden":
@@ -248,19 +646,19 @@ function controlluxtronik(id, state) {
                         data3201array[9] = Number((state.val).slice(-2));
                         controlSchaltzWoBW(data3201array);
                       } else {
-                        adapterl.log.debug("Fehler beim Auslesen der BW-Schaltzeiten Woche");
+                        adapter.log.debug("Fehler beim Auslesen der BW-Schaltzeiten Woche");
                       }
                     });
                   } else {
-                    adapterl.log.debug("Fehler beim Auslesen der BW-Schaltzeiten Woche");
+                    adapter.log.debug("Fehler beim Auslesen der BW-Schaltzeiten Woche");
                   }
                 });
               } else {
-                adapterl.log.debug("Fehler beim Auslesen der BW-Schaltzeiten Woche");
+                adapter.log.debug("Fehler beim Auslesen der BW-Schaltzeiten Woche");
               }
             });
           } else {
-            adapterl.log.debug("Fehler beim Auslesen der BW-Schaltzeiten Woche");
+            adapter.log.debug("Fehler beim Auslesen der BW-Schaltzeiten Woche");
           }
         });
 
@@ -286,15 +684,15 @@ function controlluxtronik(id, state) {
                     data2701array[8] = Number((state.val).slice(-2));
                     controlZeit(data2701array);
                   } else {
-                    adapterl.log.debug("Fehler beim Auslesen der Zeitfelder");
+                    adapter.log.debug("Fehler beim Auslesen der Zeitfelder");
                   }
                 });
               } else {
-                adapterl.log.debug("Fehler beim Auslesen der Zeitfelder");
+                adapter.log.debug("Fehler beim Auslesen der Zeitfelder");
               }
             });
           } else {
-            adapterl.log.debug("Fehler beim Auslesen der Zeitfelder");
+            adapter.log.debug("Fehler beim Auslesen der Zeitfelder");
           }
         });
 
@@ -303,12 +701,12 @@ function controlluxtronik(id, state) {
       default:
         if (id.includes("control.SchaltzWoBW.Start") || id.includes("control.SchaltzWoBW.Ende")) {
           schaltzbwblock = true;
-          setTimeout(function() {
+          later(function() {
             schaltzbwblock = false;
           }, 60000);
         } else if (id.includes("control.Zeit.uhrzeit") || id.includes("control.Zeit.dow") || id.includes("control.Zeit.datum")) {
           zeitblock = true;
-          setTimeout(function() {
+          later(function() {
             zeitblock = false;
           }, 60000);
         }
@@ -319,14 +717,10 @@ function controlluxtronik(id, state) {
 } //end controlluxtronik
 
 function controlbws(statebws) {
-  if (clientconnection == true) {
+  if (isBusy()) {
     adapter.log.debug("warte auf " + warteauf);
-    clientconnectionerror++;
-    if (clientconnectionerror > 10) {
-      adapter.log.warn("Verbindungsprobleme, starte Adapter neu");
-      restartAdapter();
-    }
-    setTimeout(function() {
+    checkStaleLock();
+    later(function() {
       controlbws(statebws);
     }, 1000);
     return;
@@ -336,14 +730,10 @@ function controlbws(statebws) {
 } //end controlbws
 
 function controlmodusww(statemodusww) {
-  if (clientconnection == true) {
+  if (isBusy()) {
     adapter.log.debug("warte auf " + warteauf);
-    clientconnectionerror++;
-    if (clientconnectionerror > 10) {
-      adapter.log.warn("Verbindungsprobleme, starte Adapter neu");
-      restartAdapter();
-    }
-    setTimeout(function() {
+    checkStaleLock();
+    later(function() {
       controlmodusww(statemodusww);
     }, 1000);
     return;
@@ -353,14 +743,10 @@ function controlmodusww(statemodusww) {
 } //end controlmodusww
 
 function controlmodusheizung(statemodusheizung) {
-  if (clientconnection == true) {
+  if (isBusy()) {
     adapter.log.debug("warte auf " + warteauf);
-    clientconnectionerror++;
-    if (clientconnectionerror > 10) {
-      adapter.log.warn("Verbindungsprobleme, starte Adapter neu");
-      restartAdapter();
-    }
-    setTimeout(function() {
+    checkStaleLock();
+    later(function() {
       controlmodusheizung(statemodusheizung);
     }, 1000);
     return;
@@ -370,178 +756,180 @@ function controlmodusheizung(statemodusheizung) {
 } //end controlmodusheizung
 
 function controlabwrls(stateabwrls) {
-  if (clientconnection == true) {
+  if (isBusy()) {
     adapter.log.debug("warte auf " + warteauf);
-    clientconnectionerror++;
-    if (clientconnectionerror > 10) {
-      adapter.log.warn("Verbindungsprobleme, starte Adapter neu");
-      restartAdapter();
-    }
-    setTimeout(function() {
+    checkStaleLock();
+    later(function() {
       controlabwrls(stateabwrls);
     }, 1000);
     return;
   }
   clientconnectionerror = 0;
-  hkfunction = true;
   adapter.log.debug("Heizkurvenfunktion aktiviert");
-
-  callluxtronik3400();
-
-  setTimeout(function() {
-    var dataHK = data3400array;
-    dataHK[0] = 3401;
-    dataHK[2] = stateabwrls;
-    callluxtronik3401(dataHK);
-  }, 2000);
-  setTimeout(callluxtronik3400, 7000);
+  lastData3400 = null;
+  runTx("Heizkurve", [
+    callluxtronik3400,
+    function() {
+      if (!lastData3400 || lastData3400.length < 11) {
+        adapter.log.warn("Heizkurve nicht geändert: die aktuellen Werte konnten nicht von der Luxtronik gelesen werden, bitte später erneut senden");
+        return;
+      }
+      var dataHK = lastData3400.map(function(v) { return String(v).trim(); });
+      dataHK[0] = 3401;
+      dataHK[2] = stateabwrls;
+      callluxtronik3401(dataHK);
+    },
+    callluxtronik3400
+  ]);
 } //end controlabwrls
 
 function controlnachtabs(statenachtabs) {
-  if (clientconnection == true) {
+  if (isBusy()) {
     adapter.log.debug("warte auf " + warteauf);
-    clientconnectionerror++;
-    if (clientconnectionerror > 10) {
-      adapter.log.warn("Verbindungsprobleme, starte Adapter neu");
-      restartAdapter();
-    }
-    setTimeout(function() {
+    checkStaleLock();
+    later(function() {
       controlnachtabs(statenachtabs);
     }, 1000);
     return;
   }
   clientconnectionerror = 0;
-  hkfunction = true;
   adapter.log.debug("Heizkurvenfunktion aktiviert");
-  callluxtronik3400();
-  setTimeout(function() {
-    var dataHK = data3400array;
-    dataHK[0] = 3401;
-    dataHK[5] = statenachtabs;
-    callluxtronik3401(dataHK);
-  }, 2000);
-  setTimeout(callluxtronik3400, 7000);
+  lastData3400 = null;
+  runTx("Heizkurve", [
+    callluxtronik3400,
+    function() {
+      if (!lastData3400 || lastData3400.length < 11) {
+        adapter.log.warn("Heizkurve nicht geändert: die aktuellen Werte konnten nicht von der Luxtronik gelesen werden, bitte später erneut senden");
+        return;
+      }
+      var dataHK = lastData3400.map(function(v) { return String(v).trim(); });
+      dataHK[0] = 3401;
+      dataHK[5] = statenachtabs;
+      callluxtronik3401(dataHK);
+    },
+    callluxtronik3400
+  ]);
 } //end controlnachtabs
 
 function controlparavhk(stateparavhk) {
-  if (clientconnection == true) {
+  if (isBusy()) {
     adapter.log.debug("warte auf " + warteauf);
-    clientconnectionerror++;
-    if (clientconnectionerror > 10) {
-      adapter.log.warn("Verbindungsprobleme, starte Adapter neu");
-      restartAdapter();
-    }
-    setTimeout(function() {
+    checkStaleLock();
+    later(function() {
       controlparavhk(stateparavhk);
     }, 1000);
     return;
   }
   clientconnectionerror = 0;
-  hkfunction = true;
   adapter.log.debug("Heizkurvenfunktion aktiviert");
-
-  callluxtronik3400();
-  setTimeout(function() {
-    var dataHK = data3400array;
-    dataHK[0] = 3401;
-    dataHK[4] = stateparavhk;
-    callluxtronik3401(dataHK);
-  }, 2000);
-  setTimeout(callluxtronik3400, 7000);
+  lastData3400 = null;
+  runTx("Heizkurve", [
+    callluxtronik3400,
+    function() {
+      if (!lastData3400 || lastData3400.length < 11) {
+        adapter.log.warn("Heizkurve nicht geändert: die aktuellen Werte konnten nicht von der Luxtronik gelesen werden, bitte später erneut senden");
+        return;
+      }
+      var dataHK = lastData3400.map(function(v) { return String(v).trim(); });
+      dataHK[0] = 3401;
+      dataHK[4] = stateparavhk;
+      callluxtronik3401(dataHK);
+    },
+    callluxtronik3400
+  ]);
 } //end controlparavhk
 
 function controlendpunkthk(stateendpunkthk) {
-  if (clientconnection == true) {
+  if (isBusy()) {
     adapter.log.debug("warte auf " + warteauf);
-    clientconnectionerror++;
-    if (clientconnectionerror > 10) {
-      adapter.log.warn("Verbindungsprobleme, starte Adapter neu");
-      restartAdapter();
-    }
-    setTimeout(function() {
+    checkStaleLock();
+    later(function() {
       controlendpunkthk(stateendpunkthk);
     }, 1000);
     return;
   }
   clientconnectionerror = 0;
-  hkfunction = true;
   adapter.log.debug("Heizkurvenfunktion aktiviert");
-
-  callluxtronik3400();
-  setTimeout(function() {
-    var dataHK = data3400array;
-    dataHK[0] = 3401;
-    dataHK[3] = stateendpunkthk;
-    callluxtronik3401(dataHK);
-  }, 2000);
-  setTimeout(callluxtronik3400, 7000);
+  lastData3400 = null;
+  runTx("Heizkurve", [
+    callluxtronik3400,
+    function() {
+      if (!lastData3400 || lastData3400.length < 11) {
+        adapter.log.warn("Heizkurve nicht geändert: die aktuellen Werte konnten nicht von der Luxtronik gelesen werden, bitte später erneut senden");
+        return;
+      }
+      var dataHK = lastData3400.map(function(v) { return String(v).trim(); });
+      dataHK[0] = 3401;
+      dataHK[3] = stateendpunkthk;
+      callluxtronik3401(dataHK);
+    },
+    callluxtronik3400
+  ]);
 } //end controlendpunkthk
 
 
 
 function controlhystbw(statehystbw) {
-  if (clientconnection == true) {
+  if (isBusy()) {
     adapter.log.debug("warte auf " + warteauf);
-    clientconnectionerror++;
-    if (clientconnectionerror > 10) {
-      adapter.log.warn("Verbindungsprobleme, starte Adapter neu");
-      restartAdapter();
-    }
-    setTimeout(function() {
+    checkStaleLock();
+    later(function() {
       controlhystbw(statehystbw);
     }, 1000);
     return;
   }
   clientconnectionerror = 0;
-  hystfunction = true;
   adapter.log.debug("Hysteresefunktion aktiviert");
-
-  callluxtronik2100();
-  setTimeout(function() {
-    var dataHyst = data2100array;
-    dataHyst[0] = 2101;
-    dataHyst[9] = statehystbw;
-    callluxtronik2101(dataHyst);
-  }, 2000);
-  setTimeout(callluxtronik2100, 7000);
+  lastData2100 = null;
+  runTx("Hysterese", [
+    callluxtronik2100,
+    function() {
+      if (!lastData2100 || lastData2100.length < 10) {
+        adapter.log.warn("Hysterese nicht geändert: die aktuellen Werte konnten nicht von der Luxtronik gelesen werden, bitte später erneut senden");
+        return;
+      }
+      var dataHyst = lastData2100.map(function(v) { return String(v).trim(); });
+      dataHyst[0] = 2101;
+      dataHyst[9] = statehystbw;
+      callluxtronik2101(dataHyst);
+    },
+    callluxtronik2100
+  ]);
 } //end controlhystbw
 
 function controlhysthk(statehysthk) {
-  if (clientconnection == true) {
+  if (isBusy()) {
     adapter.log.debug("warte auf " + warteauf);
-    clientconnectionerror++;
-    if (clientconnectionerror > 10) {
-      adapter.log.warn("Verbindungsprobleme, starte Adapter neu");
-      restartAdapter();
-    }
-    setTimeout(function() {
+    checkStaleLock();
+    later(function() {
       controlhysthk(statehysthk);
     }, 1000);
     return;
   }
   clientconnectionerror = 0;
-  hystfunction = true;
   adapter.log.debug("Hysteresefunktion aktiviert");
-
-  callluxtronik2100();
-  setTimeout(function() {
-    var dataHyst = data2100array;
-    dataHyst[0] = 2101;
-    dataHyst[3] = statehysthk;
-    callluxtronik2101(dataHyst);
-  }, 2000);
-  setTimeout(callluxtronik2100, 7000);
+  lastData2100 = null;
+  runTx("Hysterese", [
+    callluxtronik2100,
+    function() {
+      if (!lastData2100 || lastData2100.length < 10) {
+        adapter.log.warn("Hysterese nicht geändert: die aktuellen Werte konnten nicht von der Luxtronik gelesen werden, bitte später erneut senden");
+        return;
+      }
+      var dataHyst = lastData2100.map(function(v) { return String(v).trim(); });
+      dataHyst[0] = 2101;
+      dataHyst[3] = statehysthk;
+      callluxtronik2101(dataHyst);
+    },
+    callluxtronik2100
+  ]);
 } //end controlhysthk
 
 function controlSchaltzWoBW(data3201array) {
-  if (clientconnection == true) {
+  if (isBusy()) {
     adapter.log.debug("warte auf " + warteauf);
-    clientconnectionerror++;
-    if (clientconnectionerror > 10) {
-      adapter.log.warn("Verbindungsprobleme, starte Adapter neu");
-      restartAdapter();
-    }
-    setTimeout(function() {
+    checkStaleLock();
+    later(function() {
       controlSchaltzWoBW(data3201array);
     }, 1000);
     return;
@@ -552,14 +940,10 @@ function controlSchaltzWoBW(data3201array) {
 } //end controlSchaltzWoBW
 
 function controlZeit(data2701array) {
-  if (clientconnection == true) {
+  if (isBusy()) {
     adapter.log.debug("warte auf " + warteauf);
-    clientconnectionerror++;
-    if (clientconnectionerror > 10) {
-      adapter.log.warn("Verbindungsprobleme, starte Adapter neu");
-      restartAdapter();
-    }
-    setTimeout(function() {
+    checkStaleLock();
+    later(function() {
       controlZeit(data2701array);
     }, 1000);
     return;
@@ -573,8 +957,8 @@ function callluxtronik1100() {
   clientconnection = true;
   warteauf = "callluxtronik1100";
   var datacount1100 = 0;
-  var client = new net.Socket();
-  var client = client.connect(port, deviceIpAdress, function() {
+  var client = createSocket();
+  client.connect(port, deviceIpAdress, function() {
     // write out connection details
     adapter.log.debug('Connected to Luxtronik');
     datastring = "";
@@ -620,7 +1004,7 @@ function callluxtronik1100() {
               controlbws(lastsetbws);
             } else {
               adapter.log.warn("Achtung, Setzen korrekter BW-Solltemperatur mehrmals fehlgeschlagen");
-              adapter.log.warn("Adapter wird neu gestartet");
+              commWarn("Verbindung wird zurückgesetzt");
               restartAdapter();
             }
           } else {
@@ -647,8 +1031,8 @@ function callluxtronik1100() {
         data1100error++;
       }
       if (data1100error > 4) {
-        adapter.log.warn("Achtung, mehrfach unvollständiger Datensatz 1100");
-        adapter.log.warn("Adapter wird neu gestartet");
+        commWarn("Achtung, mehrfach unvollständiger Datensatz 1100");
+        commWarn("Verbindung wird zurückgesetzt");
         restartAdapter();
       }
     } catch (e) {
@@ -662,8 +1046,8 @@ function callluxtronik1100() {
 function callluxtronik1800() {
   clientconnection = true;
   warteauf = "callluxtronik1800";
-  var client = new net.Socket();
-  var client = client.connect(port, deviceIpAdress, function() {
+  var client = createSocket();
+  client.connect(port, deviceIpAdress, function() {
     // write out connection details
     adapter.log.debug('Connected to Luxtronik');
     datastring = "";
@@ -751,7 +1135,7 @@ function callluxtronik1800() {
                 adapter.setState("ablaufzeiten.WPseit", (parseInt(ablaufzeiten[2]) * 3600 + parseInt(ablaufzeiten[3]) * 60 + parseInt(ablaufzeiten[4])), true);
               }
             } else {
-              adapterl.log.debug("kein State");
+              adapter.log.debug("kein State");
               adapter.setState("ablaufzeiten.WPseit", (parseInt(ablaufzeiten[2]) * 3600 + parseInt(ablaufzeiten[3]) * 60 + parseInt(ablaufzeiten[4])), true);
             }
           });
@@ -798,6 +1182,12 @@ function callluxtronik1800() {
 
 
           data1800error = 0;
+          if (outageSince) {
+            adapter.log.info('Verbindung zur Luxtronik wiederhergestellt (Ausfall: ' + Math.max(1, Math.round((Date.now() - outageSince) / 60000)) + ' Minuten)');
+            outageSince = 0;
+          }
+          commFailures = 0;
+          setConnected(true);
         } else {
           adapter.log.debug("Datenarray1800 unvollständig, keine Werte gesetzt");
           data1800error++;
@@ -807,8 +1197,8 @@ function callluxtronik1800() {
         data1800error++;
       }
       if (data1800error > 4) {
-        adapter.log.warn("Achtung, mehrfach unvollständiger Datensatz 1800");
-        adapter.log.warn("Adapter wird neu gestartet");
+        commWarn("Achtung, mehrfach unvollständiger Datensatz 1800");
+        commWarn("Verbindung wird zurückgesetzt");
         restartAdapter();
       }
     } catch (e) {
@@ -826,9 +1216,9 @@ function callluxtronik2100() {
   clientconnection = true;
   warteauf = "callluxtronik2100";
   var datacount2100 = 0;
-  var client = new net.Socket();
+  var client = createSocket();
 
-  var client = client.connect(port, deviceIpAdress, function() {
+  client.connect(port, deviceIpAdress, function() {
     // write out connection details
     adapter.log.debug('Connected to Luxtronik');
     datastring = "";
@@ -864,32 +1254,34 @@ function callluxtronik2100() {
         adapter.log.debug("Anzahl Elemente data2100array: " + data2100array.length);
         adapter.log.debug("Anzahl Elemente data2100array SOLL: " + (parseInt(data2100array[1]) + 2))
         if (data2100array.length === parseInt(data2100array[1]) + 2) {
+          lastData2100 = data2100array.slice();
           adapter.log.debug("Anzahl Elemente data2100array: " + data2100array.length);
           adapter.log.debug("Datensatz 2100: " + data2100array);
 
-          adapter.setState("temperaturen.einstellungen.RLBegr", data2100array[2] / 10, true);
-          adapter.setState("temperaturen.einstellungen.HystHR", data2100array[3] / 10, true);
+          adapter.setStateChanged("temperaturen.einstellungen.RLBegr", data2100array[2] / 10, true);
+          adapter.setStateChanged("temperaturen.einstellungen.HystHR", data2100array[3] / 10, true);
           if (pollfunction == true) {
             adapter.setState("control.HystHKs", data2100array[3] / 10, true);
           }
-          adapter.setState("temperaturen.einstellungen.TRErhMax", data2100array[4] / 10, true);
-          adapter.setState("temperaturen.einstellungen.Freig2VD", data2100array[5] / 10, true);
-          adapter.setState("temperaturen.einstellungen.FreigZWE", data2100array[6] / 10, true);
-          adapter.setState("temperaturen.einstellungen.T-Luftabt", data2100array[7] / 10, true);
-          adapter.setState("temperaturen.einstellungen.TDIsoll", data2100array[8] / 10, true);
-          adapter.setState("temperaturen.einstellungen.HystBW", data2100array[9] / 10, true);
+          adapter.setStateChanged("temperaturen.einstellungen.TRErhMax", data2100array[4] / 10, true);
+          adapter.setStateChanged("temperaturen.einstellungen.Freig2VD", data2100array[5] / 10, true);
+          adapter.setStateChanged("temperaturen.einstellungen.FreigZWE", data2100array[6] / 10, true);
+          adapter.setStateChanged("temperaturen.einstellungen.T-Luftabt", data2100array[7] / 10, true);
+          adapter.setStateChanged("temperaturen.einstellungen.TDIsoll", data2100array[8] / 10, true);
+          adapter.setStateChanged("temperaturen.einstellungen.HystBW", data2100array[9] / 10, true);
           if (pollfunction == true) {
             adapter.setState("control.HystBWs", data2100array[9] / 10, true);
           }
-          adapter.setState("temperaturen.einstellungen.VL2VDBW", data2100array[10] / 10, true);
-          adapter.setState("temperaturen.einstellungen.TAussenMax", data2100array[11] / 10, true);
-          adapter.setState("temperaturen.einstellungen.TAussenMin", data2100array[12] / 10, true);
-          adapter.setState("temperaturen.einstellungen.TWQMin", data2100array[13] / 10, true);
-          adapter.setState("temperaturen.einstellungen.THGMax", data2100array[14] / 10, true);
-          adapter.setState("temperaturen.einstellungen.TLAbtEnde", data2100array[15] / 10, true);
-          adapter.setState("temperaturen.einstellungen.AbsenkBis", data2100array[16] / 10, true);
-          adapter.setState("temperaturen.einstellungen.VLmax", data2100array[17] / 10, true);
+          adapter.setStateChanged("temperaturen.einstellungen.VL2VDBW", data2100array[10] / 10, true);
+          adapter.setStateChanged("temperaturen.einstellungen.TAussenMax", data2100array[11] / 10, true);
+          adapter.setStateChanged("temperaturen.einstellungen.TAussenMin", data2100array[12] / 10, true);
+          adapter.setStateChanged("temperaturen.einstellungen.TWQMin", data2100array[13] / 10, true);
+          adapter.setStateChanged("temperaturen.einstellungen.THGMax", data2100array[14] / 10, true);
+          adapter.setStateChanged("temperaturen.einstellungen.TLAbtEnde", data2100array[15] / 10, true);
+          adapter.setStateChanged("temperaturen.einstellungen.AbsenkBis", data2100array[16] / 10, true);
+          adapter.setStateChanged("temperaturen.einstellungen.VLmax", data2100array[17] / 10, true);
           data2100error = 0;
+          settingsRead("2100");
         } else {
           adapter.log.debug("Datenarray2100 unvollständig, keine Werte gesetzt")
           data2100error++;
@@ -899,10 +1291,8 @@ function callluxtronik2100() {
         data2100error++;
       }
       if (data2100error > 4) {
+        // settings are read again with the next cycle; resetting the connection does not help here
         data2100error = 0;
-        adapter.log.warn("Achtung, mehrfach unvollständiger Datensatz 2100");
-        adapter.log.warn("Adapter wird neu gestartet");
-        restartAdapter();
       }
     } catch (e) {
       adapter.log.warn("callluxtronik2100 - Fehler: " + e);
@@ -920,9 +1310,9 @@ function callluxtronik3405() {
   clientconnection = true;
   warteauf = "callluxtronik3405";
   var datacount3405 = 0;
-  var client = new net.Socket();
+  var client = createSocket();
 
-  var client = client.connect(port, deviceIpAdress, function() {
+  client.connect(port, deviceIpAdress, function() {
     // write out connection details
     adapter.log.debug('Connected to Luxtronik');
     datastring = "";
@@ -966,6 +1356,7 @@ function callluxtronik3405() {
             adapter.setState("control.ModusHeizung", parseInt(data3405array[2]), true);
           }
           data3405error = 0;
+          settingsRead("3405");
         } else {
           adapter.log.debug("Datenarray3405 unvollständig, keine Werte gesetzt")
           data3405error++;
@@ -975,9 +1366,8 @@ function callluxtronik3405() {
         data3405error++;
       }
       if (data3405error > 4) {
-        adapter.log.warn("Achtung, mehrfach unvollständiger Datensatz 3405");
-        adapter.log.warn("Adapter wird neu gestartet");
-        restartAdapter();
+        // settings are read again with the next cycle; resetting the connection does not help here
+        data3405error = 0;
       }
     } catch (e) {
       adapter.log.warn("callluxtronik3405 - Fehler: " + e);
@@ -994,9 +1384,9 @@ function callluxtronik3505() {
   clientconnection = true;
   warteauf = "callluxtronik3505";
   var datacount3505 = 0;
-  var client = new net.Socket();
+  var client = createSocket();
 
-  var client = client.connect(port, deviceIpAdress, function() {
+  client.connect(port, deviceIpAdress, function() {
     // write out connection details
     adapter.log.debug('Connected to Luxtronik');
     datastring = "";
@@ -1039,6 +1429,7 @@ function callluxtronik3505() {
             adapter.setState("control.ModusWW", parseInt(data3505array[2]), true);
           }
           data3505error = 0;
+          settingsRead("3505");
         } else {
           adapter.log.debug("Datenarray3505 unvollständig, keine Werte gesetzt");
           data3505error++;
@@ -1048,9 +1439,8 @@ function callluxtronik3505() {
         data3505error++;
       }
       if (data3505error > 4) {
-        adapter.log.warn("Achtung, mehrfach unvollständiger Datensatz 3505");
-        adapter.log.warn("Adapter wird neu gestartet");
-        restartAdapter();
+        // settings are read again with the next cycle; resetting the connection does not help here
+        data3505error = 0;
       }
     } catch (e) {
       adapter.log.warn("callluxtronik3505 - Fehler: " + e);
@@ -1066,9 +1456,9 @@ function callluxtronik3200() {
   clientconnection = true;
   warteauf = "callluxtronik3200";
   var datacount3200 = 0;
-  var client = new net.Socket();
+  var client = createSocket();
 
-  var client = client.connect(port, deviceIpAdress, function() {
+  client.connect(port, deviceIpAdress, function() {
     // write out connection details
     adapter.log.debug('Connected to Luxtronik');
     datastring = "";
@@ -1121,6 +1511,7 @@ function callluxtronik3200() {
           adapter.setState("status.SchaltzWoBW.Ende2", data3200array[8].padStart(2, '0') + ":" + data3200array[9].padStart(2, '0'), true);
 
           data3200error = 0;
+          settingsRead("3200");
         } else {
           adapter.log.debug("Datenarray3200 unvollständig, keine Werte gesetzt");
           data3200error++;
@@ -1129,10 +1520,9 @@ function callluxtronik3200() {
         adapter.log.debug("Datensatz3200 unvollständig, keine Werte gesetzt");
         data3200error++;
       }
-      if (data3400error > 4) {
-        adapter.log.warn("Achtung, mehrfach unvollständiger Datensatz 3200");
-        adapter.log.warn("Adapter wird neu gestartet");
-        restartAdapter();
+      if (data3200error > 4) {
+        // settings are read again with the next cycle; resetting the connection does not help here
+        data3200error = 0;
       }
     } catch (e) {
       adapter.log.warn("callluxtronik3200 - Fehler: " + e);
@@ -1154,9 +1544,9 @@ function callluxtronik3400() {
   clientconnection = true;
   warteauf = "callluxtronik3400";
   var datacount3400 = 0;
-  var client = new net.Socket();
+  var client = createSocket();
 
-  var client = client.connect(port, deviceIpAdress, function() {
+  client.connect(port, deviceIpAdress, function() {
     // write out connection details
     adapter.log.debug('Connected to Luxtronik');
     datastring = "";
@@ -1191,16 +1581,17 @@ function callluxtronik3400() {
         adapter.log.debug("Anzahl Elemente data3400array: " + data3400array.length);
         adapter.log.debug("Anzahl Elemente data3400array SOLL: " + (parseInt(data3400array[1]) + 2));
         if (data3400array.length == 11) {
+          lastData3400 = data3400array.slice();
           adapter.log.debug("Datensatz 3400: " + data3400array);
           adapter.log.debug("Abweichung Rücklauf Soll: " + data3400array[2]);
           adapter.log.debug("Endpunkt: " + data3400array[3]);
           adapter.log.debug("Parallelverschiebung: " + data3400array[4]);
           adapter.log.debug("Nachtabsenkung: " + data3400array[5]);
 
-          adapter.setState("heizkurve.AbwRLs", data3400array[2] / 10, true);
-          adapter.setState("heizkurve.Endpunkt", data3400array[3] / 10, true);
-          adapter.setState("heizkurve.ParaV", data3400array[4] / 10, true);
-          adapter.setState("heizkurve.NachtAbs", data3400array[5] / 10, true);
+          adapter.setStateChanged("heizkurve.AbwRLs", data3400array[2] / 10, true);
+          adapter.setStateChanged("heizkurve.Endpunkt", data3400array[3] / 10, true);
+          adapter.setStateChanged("heizkurve.ParaV", data3400array[4] / 10, true);
+          adapter.setStateChanged("heizkurve.NachtAbs", data3400array[5] / 10, true);
           if (pollfunction == true) {
             adapter.setState("control.AbwRLs", data3400array[2] / 10, true);
             adapter.setState("control.EndpunktHK", data3400array[3] / 10, true);
@@ -1208,6 +1599,7 @@ function callluxtronik3400() {
             adapter.setState("control.NachtAbs", data3400array[5] / 10, true);
           }
           data3400error = 0;
+          settingsRead("3400");
         } else {
           adapter.log.debug("Datenarray3400 unvollständig, keine Werte gesetzt");
           data3400error++;
@@ -1217,9 +1609,8 @@ function callluxtronik3400() {
         data3400error++;
       }
       if (data3400error > 4) {
-        adapter.log.warn("Achtung, mehrfach unvollständiger Datensatz 3400");
-        adapter.log.warn("Adapter wird neu gestartet");
-        restartAdapter();
+        // settings are read again with the next cycle; resetting the connection does not help here
+        data3400error = 0;
       }
     } catch (e) {
       adapter.log.warn("callluxtronik3400 - Fehler: " + e);
@@ -1242,18 +1633,18 @@ function callluxtronik3400() {
 function callluxtronik3401(hkdata) {
   clientconnection = true;
   warteauf = "callluxtronik3401";
-  var client = new net.Socket();
+  var client = createSocket();
 
-  var client = client.connect(port, deviceIpAdress, function() {
+  client.connect(port, deviceIpAdress, function() {
     // write out connection details
     adapter.log.debug('Connected to Luxtronik');
     datastring = "";
     errorcount = 0;
     client.write('3401\r\n'); // send data to through the client to the host
-    setTimeout(function() {
+    later(function() {
       client.write(hkdata.toString().replace(/,/g, ';') + '\r\n');
     }, 2000);
-    setTimeout(function() {
+    later(function() {
       client.write('999\r\n');
     }, 4000);
   });
@@ -1271,10 +1662,10 @@ function callluxtronik3401(hkdata) {
         adapter.log.warn("Kommunikationsstörung wird behoben gestartet");
 
         client.write('3401\r\n'); // send data to through the client to the host
-        setTimeout(function() {
+        later(function() {
           client.write('3401;0\r\n');
         }, 100);
-        setTimeout(function() {
+        later(function() {
           client.write('999\r\n');
 
         }, 200);
@@ -1314,18 +1705,18 @@ function callluxtronik3401(hkdata) {
 function callluxtronik2101(dataHyst) {
   clientconnection = true;
   warteauf = "callluxtronik2101";
-  var client = new net.Socket();
+  var client = createSocket();
 
-  var client = client.connect(port, deviceIpAdress, function() {
+  client.connect(port, deviceIpAdress, function() {
     // write out connection details
     adapter.log.debug('Connected to Luxtronik');
     datastring = "";
     errorcount = 0;
     client.write('2101\r\n'); // send data to through the client to the host
-    setTimeout(function() {
+    later(function() {
       client.write(dataHyst.toString().replace(/,/g, ';') + '\r\n');
     }, 2000);
-    setTimeout(function() {
+    later(function() {
       client.write('999\r\n');
     }, 4000);
   });
@@ -1343,10 +1734,10 @@ function callluxtronik2101(dataHyst) {
         adapter.log.warn("Kommunikationsstörung wird behoben gestartet");
 
         client.write('2101\r\n'); // send data to through the client to the host
-        setTimeout(function() {
+        later(function() {
           client.write('2101;0\r\n');
         }, 100);
-        setTimeout(function() {
+        later(function() {
           client.write('999\r\n');
 
         }, 200);
@@ -1388,17 +1779,17 @@ function callluxtronik2101(dataHyst) {
 function callluxtronik3406(statemodusheizung) {
   clientconnection = true;
   warteauf = "callluxtronik3406";
-  var client = new net.Socket();
+  var client = createSocket();
 
-  var client = client.connect(port, deviceIpAdress, function() {
+  client.connect(port, deviceIpAdress, function() {
     // write out connection details
     adapter.log.debug('Connected to Luxtronik');
     datastring = "";
     client.write('3406\r\n'); // send data to through the client to the host
-    setTimeout(function() {
+    later(function() {
       client.write('3406;1;' + statemodusheizung + '\r\n');
     }, 2000);
-    setTimeout(function() {
+    later(function() {
       client.write('999\r\n');
     }, 4000);
   });
@@ -1416,10 +1807,10 @@ function callluxtronik3406(statemodusheizung) {
         adapter.log.warn("Kommunikationsstörung wird behoben gestartet");
 
         client.write('3406\r\n'); // send data to through the client to the host
-        setTimeout(function() {
+        later(function() {
           client.write('3406;0\r\n');
         }, 100);
-        setTimeout(function() {
+        later(function() {
           client.write('999\r\n');
 
         }, 200);
@@ -1458,17 +1849,17 @@ function callluxtronik3406(statemodusheizung) {
 function callluxtronik3506(statemodusww) {
   clientconnection = true;
   warteauf = "callluxtronik3506";
-  var client = new net.Socket();
+  var client = createSocket();
 
-  var client = client.connect(port, deviceIpAdress, function() {
+  client.connect(port, deviceIpAdress, function() {
     // write out connection details
     adapter.log.debug('Connected to Luxtronik');
     datastring = "";
     client.write('3506\r\n'); // send data to through the client to the host
-    setTimeout(function() {
+    later(function() {
       client.write('3506;1;' + statemodusww + '\r\n');
     }, 2000);
-    setTimeout(function() {
+    later(function() {
       client.write('999\r\n');
     }, 4000);
   });
@@ -1486,10 +1877,10 @@ function callluxtronik3506(statemodusww) {
         adapter.log.warn("Kommunikationsstörung wird behoben gestartet");
 
         client.write('3506\r\n'); // send data to through the client to the host
-        setTimeout(function() {
+        later(function() {
           client.write('3506;0\r\n');
         }, 100);
-        setTimeout(function() {
+        later(function() {
           client.write('999\r\n');
 
         }, 200);
@@ -1525,19 +1916,19 @@ function callluxtronik3506(statemodusww) {
 function callluxtronik3501(statebws) {
   clientconnection = true;
   warteauf = "callluxtronik3501";
-  var client = new net.Socket();
+  var client = createSocket();
 
-  var client = client.connect(port, deviceIpAdress, function() {
+  client.connect(port, deviceIpAdress, function() {
     // write out connection details
     adapter.log.debug('Connected to Luxtronik');
     adapter.log.debug("statebws = " + statebws);
 
     datastring = "";
     client.write('3501\r\n'); // send data to through the client to the host
-    setTimeout(function() {
+    later(function() {
       client.write('3501;1;' + statebws + '\r\n');
     }, 2000);
-    setTimeout(function() {
+    later(function() {
       client.write('999\r\n');
     }, 4000);
   });
@@ -1555,10 +1946,10 @@ function callluxtronik3501(statebws) {
         adapter.log.warn("Kommunikationsstörung wird behoben gestartet");
 
         client.write('3501\r\n'); // send data to through the client to the host
-        setTimeout(function() {
+        later(function() {
           client.write('3501;0\r\n');
         }, 100);
-        setTimeout(function() {
+        later(function() {
           client.write('999\r\n');
 
         }, 200);
@@ -1577,27 +1968,37 @@ function callluxtronik3501(statebws) {
     adapter.log.debug("Connection closed");
     adapter.log.debug("Datenset: " + datastring);
     adapter.log.debug("Anzahl Elemente Datenset: " + datastring.length);
+    let confirmed = false;
+    let answer = null;
     try {
-      if (datastring != "") {
-
-        var data3501array = datastring.split('\r\n');
-        adapter.log.debug("data3501array = " + data3501array);
-
-
-        if (((data3501array[3].split(';'))[2]) == lastsetbws) {
-          adapter.log.debug("Warmwasser soll neu: " + ((data3501array[3].split(';'))[2]) / 10);
-          adapter.setState("temperaturen.BWs", ((data3501array[3].split(';'))[2]) / 10, true);
-          setTimeout(callluxtronik1100, 3000);
-        } else {
-          adapter.log.debug("BW-Solltemperatur setzen nicht erfolgreich, wird wiederholt");
-          controlbws(lastsetbws);
-        }
-      }
+      const line = datastring.split('\r\n')[3];
+      if (line !== undefined && line.split(';')[2] !== undefined) answer = line.split(';')[2];
     } catch (e) {
-      adapter.log.warn("callluxtronik3501 - Fehler: " + e);
+      adapter.log.debug("callluxtronik3501 - Antwort nicht auswertbar: " + e);
+    }
+    if (answer !== null && answer == lastsetbws) {
+      confirmed = true;
+      bwretry = 0;
+      adapter.log.debug("Warmwasser soll neu: " + answer / 10);
+      adapter.setState("temperaturen.BWs", answer / 10, true);
     }
     adapter.log.debug("Daten 3501 fertig verarbeitet.");
     clientconnection = false;
+    if (confirmed) {
+      whenFree(callluxtronik1100, 3000);
+      return;
+    }
+    // no, incomplete or different answer: the value is not confirmed, so it is repeated (limited)
+    bwretry++;
+    const reason = datastring === "" ? "keine Antwort" : (answer === null ? "unvollständige Antwort" : "Luxtronik meldet " + answer / 10 + " °C");
+    if (bwretry <= 3) {
+      adapter.log.info("Warmwasser-Soll " + lastsetbws / 10 + " °C nicht bestätigt (" + reason + "), neuer Versuch in 10 s (" + bwretry + "/3)");
+      later(function() {
+        controlbws(lastsetbws);
+      }, 10000);
+    } else {
+      adapter.log.warn("Warmwasser-Soll " + lastsetbws / 10 + " °C konnte nach 3 Wiederholungen nicht gesetzt werden (" + reason + "), Vorgang abgebrochen");
+    }
   });
 } //endcallluxtronik3501
 
@@ -1606,18 +2007,18 @@ function callluxtronik3501(statebws) {
 function callluxtronik3201(data3201array) {
   clientconnection = true;
   warteauf = "callluxtronik3201";
-  var client = new net.Socket();
+  var client = createSocket();
 
-  var client = client.connect(port, deviceIpAdress, function() {
+  client.connect(port, deviceIpAdress, function() {
     // write out connection details
     adapter.log.debug('Connected to Luxtronik');
     datastring = "";
     errorcount = 0;
     client.write('3201\r\n'); // send data to through the client to the host
-    setTimeout(function() {
+    later(function() {
       client.write(data3201array.toString().replace(/,/g, ';') + '\r\n');
     }, 2000);
-    setTimeout(function() {
+    later(function() {
       client.write('999\r\n');
     }, 4000);
   });
@@ -1635,10 +2036,10 @@ function callluxtronik3201(data3201array) {
         adapter.log.warn("Kommunikationsstörung wird behoben gestartet");
 
         client.write('3201\r\n'); // send data to through the client to the host
-        setTimeout(function() {
+        later(function() {
           client.write('3201;0\r\n');
         }, 100);
-        setTimeout(function() {
+        later(function() {
           client.write('999\r\n');
 
         }, 200);
@@ -1662,7 +2063,7 @@ function callluxtronik3201(data3201array) {
       if (datastring != "") {
         var data3201array = datastring.split('\r\n');
         adapter.log.debug("Schaltzeiten neu: " + data3201array);
-        setTimeout(callluxtronik3200, 2000)
+        whenFree(callluxtronik3200, 2000)
         if (errorcount == 1) {
           errorcount = 0;
         }
@@ -1679,18 +2080,18 @@ function callluxtronik3201(data3201array) {
 function callluxtronik2701(data2701array) {
   clientconnection = true;
   warteauf = "callluxtronik2701";
-  var client = new net.Socket();
+  var client = createSocket();
 
-  var client = client.connect(port, deviceIpAdress, function() {
+  client.connect(port, deviceIpAdress, function() {
     // write out connection details
     adapter.log.debug('Connected to Luxtronik');
     datastring = "";
     errorcount = 0;
     client.write('2701\r\n'); // send data to through the client to the host
-    setTimeout(function() {
+    later(function() {
       client.write(data2701array.toString().replace(/,/g, ';') + '\r\n');
     }, 2000);
-    setTimeout(function() {
+    later(function() {
       client.write('999\r\n');
     }, 4000);
   });
@@ -1708,10 +2109,10 @@ function callluxtronik2701(data2701array) {
         adapter.log.warn("Kommunikationsstörung wird behoben gestartet");
 
         client.write('2701\r\n'); // send data to through the client to the host
-        setTimeout(function() {
+        later(function() {
           client.write('2701;0\r\n');
         }, 100);
-        setTimeout(function() {
+        later(function() {
           client.write('999\r\n');
 
         }, 200);
@@ -1735,7 +2136,7 @@ function callluxtronik2701(data2701array) {
       if (datastring != "") {
         var data2701array = datastring.split('\r\n');
         adapter.log.debug("Zeit und Datum neu: " + data2701array);
-        //setTimeout(callluxtronik3200, 2000)
+        //later(callluxtronik3200, 2000)
         if (errorcount == 1) {
           errorcount = 0;
         }
@@ -1879,9 +2280,14 @@ function toTimeString(totalseconds) {
 } //end toTimeString
 
 function restartAdapter() {
-  adapter.getForeignObject('system.adapter.' + adapter.namespace, (err, obj) => {
-    if (obj) adapter.setForeignObject('system.adapter.' + adapter.namespace, obj);
-  });
+  // formerly rewrote the instance object (= restart of the whole adapter, which left stale
+  // connections on the RS232-LAN converter). Now only the connection state is reset.
+  commWarn('Verbindung zur Luxtronik wird zurückgesetzt');
+  pollQueue = [];
+  pollfunction = false;
+  clientconnection = false;
+  clientconnectionerror = 0;
+  data1100error = data1800error = data2100error = data3405error = data3505error = data3200error = data3400error = 0;
 } // endFunctionRestartAdapter
 
 // If started as allInOne/compact mode => return function to create instance
