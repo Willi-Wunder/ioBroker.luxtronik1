@@ -69,6 +69,7 @@ Values in the 'control' - channel have to be set with ack=false to trigger an ac
 - (Willi-Wunder) Settings requests without answer no longer reset the connection ("mehrfach unvollständiger Datensatz"); they are simply read again with the next cycle
 - (Willi-Wunder) New states `info.timeouts_heute`, `info.timeouts_gestern` and `info.letzter_timeout` count the requests the Luxtronik did not answer
 - (Willi-Wunder) Hot water target (`control.BWs`): if the Luxtronik does not answer the write command or answers incompletely, the value is now repeated up to 3 times every 10 s and a warning is logged if it still fails. Before, the value was silently dropped (an incomplete answer even raised a TypeError), so the target could stay at the old value
+- (Willi-Wunder) Commands: heating curve values follow the limits of the controller: end point 20 to 70, parallel shift 5 to 35, night setback -15 to 0, return deviation -5 to 5, all in steps of 0.5; values outside are rejected with a warning and not sent; range, step and name of these states are updated at start
 - (Willi-Wunder) Added resilience tests with a mock converter (`test/testConnectionResilience.js`)
 
 ### 0.4.2 (2024-11-08)

@@ -537,7 +537,11 @@ const NUMERIC_CONTROLS = ["control.BWs", "control.NachtAbs", "control.ParaVHK", 
 const CONTROL_LIMITS = {
   "control.BWs": {min: 30, max: 65, step: 1, unit: "°C", label: "Warmwassertemperatur SOLL (30 - 65, +/-1)"}, // hot water target: whole degrees only
   "control.HystBWs": {min: 1, max: 30, step: 1, unit: "°K", label: "Hysterese Brauchwasser Soll (1 - 30, +/-1)"}, // hysteresis hot water: whole degrees only
-  "control.HystHKs": {min: 0.5, max: 3, step: 0.5, unit: "°K", label: "Hysterese Heizkreis SOLL (0.5 - 3, +/-0.5)"} // hysteresis heating (HR)
+  "control.HystHKs": {min: 0.5, max: 3, step: 0.5, unit: "°K", label: "Hysterese Heizkreis SOLL (0.5 - 3, +/-0.5)"}, // hysteresis heating (HR)
+  "control.EndpunktHK": {min: 20, max: 70, step: 0.5, unit: "°C", label: "Endpunkt Heizkurve (20 - 70, +/-0.5 )"},
+  "control.ParaVHK": {min: 5, max: 35, step: 0.5, unit: "°C", label: "Parallelverschiebung Heizkurve (5 - 35, +/-0.5)"},
+  "control.NachtAbs": {min: -15, max: 0, step: 0.5, unit: "°C", label: "Nachtabsenkung (-15 - 0, +/-0.5)"},
+  "control.AbwRLs": {min: -5, max: 5, step: 0.5, unit: "°C", label: "Soll-Abweichung Rücklauf (-5 - 5, +/-0.5)"}
 };
 
 // Existing installations keep the objects they were created with. Bring range, step, unit and name of the
