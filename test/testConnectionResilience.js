@@ -238,16 +238,31 @@ describe('connection resilience', function () {
         await unload(a);
     });
 
-    it('invalid set value is rejected, decimal value is rounded to tenths', async function () {
+    it('invalid set value is rejected, valid heating curve value is written', async function () {
         this.timeout(60000);
         conv = await protocolConverter(true);
         const a = startAdapter({ host: '127.0.0.1', port: conv.port, pollInterval: 600000, socketTimeout: 3000 });
         a.emit('stateChange', 'luxtronik1.0.control.BWs', { val: 'abc', ack: false });
         assert.ok(record.warnings.some(w => w.includes('Ungültiger Wert')), 'invalid value is reported');
         a.emit('stateChange', 'luxtronik1.0.control.EndpunktHK', { val: 40.04, ack: false });
+        assert.strictEqual(record.warnings.filter(w => w.includes('Ungültiger Wert')).length, 2, '40.04 is not a multiple of 0.5');
+        a.emit('stateChange', 'luxtronik1.0.control.EndpunktHK', { val: 40, ack: false });
         assert.ok(await waitFor(() => conv.conns.some(c => c.lines.includes('999')), 40000), 'write sequence finished');
-        assert.ok(conv.conns.some(c => c.lines.includes('3401;9;10;400;30;40;50;60;70;80;90')), 'rounded to 400, got ' + JSON.stringify(conv.conns.map(c => c.lines)));
+        assert.ok(conv.conns.some(c => c.lines.includes('3401;9;10;400;30;40;50;60;70;80;90')), '40 -> 400, got ' + JSON.stringify(conv.conns.map(c => c.lines)));
         assert.ok(!conv.conns.some(c => c.lines.some(l => /NaN|abc/.test(l))), 'nothing invalid was sent');
+        await unload(a);
+    });
+
+    it('heating curve: limits of the controller are enforced (end point 20-70, parallel shift 5-35, night setback -15-0, return deviation -5-5, steps of 0.5)', async function () {
+        this.timeout(60000);
+        conv = await protocolConverter(true);
+        const a = startAdapter({ host: '127.0.0.1', port: conv.port, pollInterval: 600000, socketTimeout: 3000 });
+        const bad = [['EndpunktHK', 19.5], ['EndpunktHK', 70.5], ['EndpunktHK', 40.2], ['ParaVHK', 4.5], ['ParaVHK', 35.5], ['NachtAbs', 0.5], ['NachtAbs', -15.5], ['NachtAbs', -2.25], ['AbwRLs', 5.5], ['AbwRLs', -6]];
+        bad.forEach(b => a.emit('stateChange', 'luxtronik1.0.control.' + b[0], { val: b[1], ack: false }));
+        assert.strictEqual(record.warnings.filter(w => w.includes('Ungültiger Wert')).length, bad.length, 'every invalid value is rejected');
+        const good = [['EndpunktHK', 20], ['EndpunktHK', 70], ['ParaVHK', 5], ['ParaVHK', 35], ['NachtAbs', 0], ['NachtAbs', -15], ['AbwRLs', -5], ['AbwRLs', 5], ['AbwRLs', 0.5]];
+        good.forEach(g => a.emit('stateChange', 'luxtronik1.0.control.' + g[0], { val: g[1], ack: false }));
+        assert.strictEqual(record.warnings.filter(w => w.includes('Ungültiger Wert')).length, bad.length, 'no further warning, the limits themselves are valid');
         await unload(a);
     });
 
@@ -273,6 +288,10 @@ describe('connection resilience', function () {
         assert.strictEqual(record.extended['control.HystBWs'].common.step, 1);
         assert.strictEqual(record.extended['control.HystBWs'].common.min, 1);
         assert.strictEqual(record.extended['control.HystHKs'].common.step, 0.5);
+        assert.strictEqual(record.extended['control.EndpunktHK'].common.min, 20);
+        assert.strictEqual(record.extended['control.ParaVHK'].common.max, 35);
+        assert.strictEqual(record.extended['control.NachtAbs'].common.min, -15);
+        assert.strictEqual(record.extended['control.AbwRLs'].common.max, 5);
         await unload(a);
     });
 
