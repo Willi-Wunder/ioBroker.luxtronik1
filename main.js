@@ -574,6 +574,51 @@ function toTenths(value, id) {
   return Math.round(n * 10);
 }
 
+// Control commands that are not plain numbers: check everything before anything is sent
+function toMode(value, id) {
+  const n = Number(value);
+  if (value === null || value === "" || typeof value === "boolean" || !Number.isInteger(n) || n < 0 || n > 4) {
+    adapter.log.warn("Ungültiger Wert für " + id + ": " + value + " (erlaubt: ganze Zahlen 0 bis 4) - Befehl wird nicht gesendet");
+    return null;
+  }
+  return n;
+}
+// "hh:mm" or "hh:mm:ss" -> [hour, minute, second]; 24:00 only if allow24
+function parseClock(value, withSeconds, allow24) {
+  if (typeof value !== "string") return null;
+  const m = /^(\d{1,2}):(\d{2})(?::(\d{2}))?$/.exec(value.trim());
+  if (!m) return null;
+  if (m[3] !== undefined && !withSeconds) return null;
+  const h = Number(m[1]), min = Number(m[2]), sec = m[3] === undefined ? 0 : Number(m[3]);
+  if (min > 59 || sec > 59) return null;
+  if (h > 23 && !(allow24 && h === 24 && min === 0 && sec === 0)) return null;
+  return [h, min, sec];
+}
+// "dd.mm.yy" or "dd.mm.yyyy" -> [day, month, year (two digits)]
+function parseDate(value) {
+  if (typeof value !== "string") return null;
+  const m = /^(\d{1,2})\.(\d{1,2})\.(\d{2}|\d{4})$/.exec(value.trim());
+  if (!m) return null;
+  const d = Number(m[1]), mo = Number(m[2]);
+  if (d < 1 || d > 31 || mo < 1 || mo > 12) return null;
+  return [d, mo, Number(m[3].slice(-2))];
+}
+// reads the states one after the other; a missing state is reported and the command is not sent
+function readStates(ids, cb) {
+  const values = {};
+  (function next(i) {
+    if (i >= ids.length) return cb(values);
+    adapter.getState(ids[i], function(err, state) {
+      if (err || !state) {
+        adapter.log.warn("Befehl wird nicht gesendet: " + ids[i] + " kann nicht gelesen werden");
+        return;
+      }
+      values[ids[i]] = state.val;
+      next(i + 1);
+    });
+  })(0);
+}
+
 function controlluxtronik(id, state) {
   try {
     let tenths = null;
@@ -589,15 +634,21 @@ function controlluxtronik(id, state) {
         controlbws(tenths);
         break;
 
-      case "control.ModusWW":
-        adapter.log.debug("Setze Modus Warmwasser auf: " + modus[state]);
-        controlmodusww(state);
+      case "control.ModusWW": {
+        const mode = toMode(state, id);
+        if (mode === null) return;
+        adapter.log.debug("Setze Modus Warmwasser auf: " + modus[mode]);
+        controlmodusww(mode);
         break;
+      }
 
-      case "control.ModusHeizung":
-        adapter.log.debug("Setze Modus Heizung auf: " + modus[state]);
-        controlmodusheizung(state);
+      case "control.ModusHeizung": {
+        const mode = toMode(state, id);
+        if (mode === null) return;
+        adapter.log.debug("Setze Modus Heizung auf: " + modus[mode]);
+        controlmodusheizung(mode);
         break;
+      }
 
       case "control.NachtAbs":
         adapter.log.debug("Setze Nachtabsenkung auf: " + state + "°C");
@@ -629,78 +680,58 @@ function controlluxtronik(id, state) {
         controlhysthk(tenths);
         break;
 
-      case "control.SchaltzWoBW.senden":
+      case "control.SchaltzWoBW.senden": {
         adapter.log.debug("Sende Schaltzeiten BW Woche");
-
-        adapter.getState("control.SchaltzWoBW.Start1", function(err, state) {
-          if (state) {
-            data3201array[2] = Number((state.val).slice(0, 2));
-            data3201array[3] = Number((state.val).slice(-2));
-            adapter.getState("control.SchaltzWoBW.Ende1", function(err, state) {
-              if (state) {
-                data3201array[4] = Number((state.val).slice(0, 2));
-                data3201array[5] = Number((state.val).slice(-2));
-                adapter.getState("control.SchaltzWoBW.Start2", function(err, state) {
-                  if (state) {
-                    data3201array[6] = Number((state.val).slice(0, 2));
-                    data3201array[7] = Number((state.val).slice(-2));
-                    adapter.getState("control.SchaltzWoBW.Ende2", function(err, state) {
-                      if (state) {
-                        data3201array[8] = Number((state.val).slice(0, 2));
-                        data3201array[9] = Number((state.val).slice(-2));
-                        controlSchaltzWoBW(data3201array);
-                      } else {
-                        adapter.log.debug("Fehler beim Auslesen der BW-Schaltzeiten Woche");
-                      }
-                    });
-                  } else {
-                    adapter.log.debug("Fehler beim Auslesen der BW-Schaltzeiten Woche");
-                  }
-                });
-              } else {
-                adapter.log.debug("Fehler beim Auslesen der BW-Schaltzeiten Woche");
-              }
-            });
-          } else {
-            adapter.log.debug("Fehler beim Auslesen der BW-Schaltzeiten Woche");
+        const ids = ["Start1", "Ende1", "Start2", "Ende2"].map(function(n) { return "control.SchaltzWoBW." + n; });
+        readStates(ids, function(v) {
+          const parsed = [];
+          for (let i = 0; i < ids.length; i++) {
+            const t = parseClock(v[ids[i]], false, true);
+            if (!t) {
+              adapter.log.warn("Ungültige Schaltzeit " + ids[i] + ": " + v[ids[i]] + " (erwartet hh:mm von 00:00 bis 24:00) - Befehl wird nicht gesendet");
+              return;
+            }
+            parsed.push(t);
           }
+          for (let i = 0; i < parsed.length; i++) {
+            data3201array[2 + 2 * i] = parsed[i][0];
+            data3201array[3 + 2 * i] = parsed[i][1];
+          }
+          controlSchaltzWoBW(data3201array);
         });
+        break;
+      }
 
-
-        break
-
-
-      case "control.Zeit.senden":
+      case "control.Zeit.senden": {
         adapter.log.debug("Sende Zeit und Datum");
-
-        adapter.getState("control.Zeit.datum", function(err, state) {
-          if (state) {
-            data2701array[2] = Number((state.val).slice(-2));
-            data2701array[3] = Number((state.val).slice(3, 5));
-            data2701array[4] = Number((state.val).slice(0, 2));
-            adapter.getState("control.Zeit.dow", function(err, state) {
-              if (state) {
-                data2701array[5] = state.val;
-                adapter.getState("control.Zeit.uhrzeit", function(err, state) {
-                  if (state) {
-                    data2701array[6] = Number((state.val).slice(0, 2));
-                    data2701array[7] = Number((state.val).slice(3, 5));
-                    data2701array[8] = Number((state.val).slice(-2));
-                    controlZeit(data2701array);
-                  } else {
-                    adapter.log.debug("Fehler beim Auslesen der Zeitfelder");
-                  }
-                });
-              } else {
-                adapter.log.debug("Fehler beim Auslesen der Zeitfelder");
-              }
-            });
-          } else {
-            adapter.log.debug("Fehler beim Auslesen der Zeitfelder");
+        const idDatum = "control.Zeit.datum", idDow = "control.Zeit.dow", idUhr = "control.Zeit.uhrzeit";
+        readStates([idDatum, idDow, idUhr], function(v) {
+          const d = parseDate(v[idDatum]);
+          const t = parseClock(v[idUhr], true, false);
+          const dow = Number(v[idDow]);
+          if (!d) {
+            adapter.log.warn("Ungültiges Datum: " + v[idDatum] + " (erwartet dd.mm.yy) - Zeit wird nicht gesendet");
+            return;
           }
+          if (!t) {
+            adapter.log.warn("Ungültige Uhrzeit: " + v[idUhr] + " (erwartet hh:mm:ss oder hh:mm) - Zeit wird nicht gesendet");
+            return;
+          }
+          if (v[idDow] === null || v[idDow] === "" || typeof v[idDow] === "boolean" || !Number.isInteger(dow) || dow < 0 || dow > 6) {
+            adapter.log.warn("Ungültiger Wochentag: " + v[idDow] + " (erlaubt: 0 bis 6) - Zeit wird nicht gesendet");
+            return;
+          }
+          data2701array[2] = d[2];
+          data2701array[3] = d[1];
+          data2701array[4] = d[0];
+          data2701array[5] = dow;
+          data2701array[6] = t[0];
+          data2701array[7] = t[1];
+          data2701array[8] = t[2];
+          controlZeit(data2701array);
         });
-
-        break
+        break;
+      }
 
       default:
         if (id.includes("control.SchaltzWoBW.Start") || id.includes("control.SchaltzWoBW.Ende")) {
