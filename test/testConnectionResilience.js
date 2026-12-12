@@ -25,7 +25,7 @@ class FakeAdapter extends EventEmitter {
     setStateChanged(id, val) { this.setState(id, val); }
     setObjectNotExists(id, obj, cb) { record.created[id] = obj; if (cb) cb(); }
     subscribeStates() {}
-    getState(id, cb) { if (cb) cb(null, null); }
+    getState(id, cb) { if (cb) cb(null, id in record.values ? { val: record.values[id] } : null); }
     getForeignObject(id, cb) { cb(null, {}); }
     getObject(id, cb) { cb(null, { _id: id, common: { min: 0.5, max: 3, step: 0.5, unit: '°C', name: 'old' } }); }
     extendObject(id, obj) { record.extended[id] = obj; }
@@ -143,7 +143,7 @@ function startAdapter(config) {
     if (config.requestGap === undefined) config.requestGap = 300;
     if (config.retryDelay === undefined) config.retryDelay = 300; // default is 10 s, shortened to keep the tests fast
     if (config.settingsEvery === undefined) config.settingsEvery = 1; // default is 5: the tests below ask for all data sets in every cycle
-    record = { config, warnings: [], errors: [], states: {}, foreignWrites: 0, extended: {}, created: {}, infos: [], conn: [] };
+    record = { config, warnings: [], errors: [], states: {}, foreignWrites: 0, extended: {}, created: {}, values: {}, infos: [], conn: [] };
     delete require.cache[require.resolve(MAIN)];
     const adapter = require(MAIN)({});
     adapter.emit('ready');
@@ -263,6 +263,68 @@ describe('connection resilience', function () {
         const good = [['EndpunktHK', 20], ['EndpunktHK', 70], ['ParaVHK', 5], ['ParaVHK', 35], ['NachtAbs', 0], ['NachtAbs', -15], ['AbwRLs', -5], ['AbwRLs', 5], ['AbwRLs', 0.5]];
         good.forEach(g => a.emit('stateChange', 'luxtronik1.0.control.' + g[0], { val: g[1], ack: false }));
         assert.strictEqual(record.warnings.filter(w => w.includes('Ungültiger Wert')).length, bad.length, 'no further warning, the limits themselves are valid');
+        await unload(a);
+    });
+
+    it('operating modes: only whole numbers 0-4 are sent', async function () {
+        this.timeout(60000);
+        conv = await protocolConverter(true);
+        const a = startAdapter({ host: '127.0.0.1', port: conv.port, pollInterval: 600000, socketTimeout: 3000 });
+        const bad = [['ModusWW', 5], ['ModusWW', -1], ['ModusWW', 'abc'], ['ModusWW', 1.5], ['ModusHeizung', 224], ['ModusHeizung', true]];
+        bad.forEach(b => a.emit('stateChange', 'luxtronik1.0.control.' + b[0], { val: b[1], ack: false }));
+        assert.strictEqual(record.warnings.filter(w => w.includes('Ungültiger Wert')).length, bad.length, 'every invalid mode is rejected');
+        a.emit('stateChange', 'luxtronik1.0.control.ModusWW', { val: 3, ack: false });
+        assert.ok(await waitFor(() => conv.conns.some(c => c.lines.includes('999')), 40000), 'valid value is written');
+        const writes = conv.conns.filter(c => c.lines[0] === '3506');
+        assert.strictEqual(writes.length, 1, 'only the valid command was sent');
+        assert.strictEqual(writes[0].lines[1], '3506;1;3');
+        await unload(a);
+    });
+
+    it('switching times: only hh:mm from 00:00 to 24:00 are sent', async function () {
+        this.timeout(60000);
+        conv = await protocolConverter(true);
+        const a = startAdapter({ host: '127.0.0.1', port: conv.port, pollInterval: 600000, socketTimeout: 3000 });
+        const ids = ['Start1', 'Ende1', 'Start2', 'Ende2'].map(n => 'control.SchaltzWoBW.' + n);
+        const send = () => a.emit('stateChange', 'luxtronik1.0.control.SchaltzWoBW.senden', { val: true, ack: false });
+        ids.forEach(id => { record.values[id] = '00:00'; });
+        record.values[ids[1]] = '25:00'; send();
+        record.values[ids[1]] = '12:60'; send();
+        record.values[ids[1]] = 'ab:cd'; send();
+        record.values[ids[1]] = 1200; send();
+        record.values[ids[1]] = '24:30'; send();
+        delete record.values[ids[3]]; record.values[ids[1]] = '22:00'; send();
+        await sleep(300);
+        assert.strictEqual(record.warnings.filter(w => w.includes('Ungültige Schaltzeit')).length, 5, 'invalid values: ' + JSON.stringify(record.warnings));
+        assert.strictEqual(record.warnings.filter(w => w.includes('kann nicht gelesen werden')).length, 1, 'missing state is reported');
+        assert.ok(!conv.conns.some(c => c.lines.includes('3201')), 'nothing sent so far');
+        record.values[ids[0]] = '06:00'; record.values[ids[1]] = '22:00'; record.values[ids[2]] = '00:00'; record.values[ids[3]] = '24:00'; send();
+        assert.ok(await waitFor(() => conv.conns.some(c => c.lines.includes('999')), 40000), 'valid times are written');
+        const w = conv.conns.filter(c => c.lines[0] === '3201');
+        assert.strictEqual(w.length, 1);
+        assert.strictEqual(w[0].lines[1], '3201;8;6;0;22;0;0;0;24;0');
+        await unload(a);
+    });
+
+    it('date and time: only valid values are sent', async function () {
+        this.timeout(60000);
+        conv = await protocolConverter(true);
+        const a = startAdapter({ host: '127.0.0.1', port: conv.port, pollInterval: 600000, socketTimeout: 3000 });
+        const send = () => a.emit('stateChange', 'luxtronik1.0.control.Zeit.senden', { val: true, ack: false });
+        const set = (d, w, t) => { record.values['control.Zeit.datum'] = d; record.values['control.Zeit.dow'] = w; record.values['control.Zeit.uhrzeit'] = t; };
+        set('31.13.26', 6, '14:30:15'); send();
+        set('12.12.26', 7, '14:30:15'); send();
+        set('12.12.26', 6, '24:00:00'); send();
+        set('12.12.26', 6, '14:30:61'); send();
+        set(12, 6, '14:30:15'); send();
+        await sleep(300);
+        assert.strictEqual(record.warnings.filter(w => /Ungültig/.test(w)).length, 5, 'invalid values: ' + JSON.stringify(record.warnings));
+        assert.ok(!conv.conns.some(c => c.lines.includes('2701')), 'nothing sent so far');
+        set('12.12.26', 6, '14:30:15'); send();
+        assert.ok(await waitFor(() => conv.conns.some(c => c.lines.includes('999')), 40000), 'valid time is written');
+        const w = conv.conns.filter(c => c.lines[0] === '2701');
+        assert.strictEqual(w.length, 1);
+        assert.strictEqual(w[0].lines[1], '2701;7;26;12;12;6;14;30;15');
         await unload(a);
     });
 
