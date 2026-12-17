@@ -388,6 +388,61 @@ function shutdown() {
 }
 // ----------------------------------------------------------------------------
 
+// The controller may send other text in front of the echo of the request: its start-up messages after a restart
+// or the rest of an earlier answer. The answer is complete when the closing line '1800;8' follows the first data line '1100;'.
+function answer1800Complete(text) {
+  const i = text.indexOf('1100;');
+  return i >= 0 && text.indexOf('1800;8', i) >= 0;
+}
+// the data lines are read from fixed positions ([2] = '1100;...'): drop everything in front of the first data line
+function alignLines1800(lines) {
+  const i = lines.findIndex(l => l.startsWith('1100;'));
+  if (i < 0) return lines;
+  return i >= 2 ? lines.slice(i - 2) : new Array(2 - i).fill('').concat(lines);
+}
+
+// structure of the answer to 1800: [0] echo of the request, [1] '1800;8', [2] 1100 ... [6] 1450, [21] 1700
+// (line index, expected first field, minimum number of fields, all fields numeric)
+const SPEC_1800 = [[2, '1100', 14, true], [3, '1200', 8, true], [4, '1300', 15, true], [5, '1400', 31, true], [6, '1450', 11, true], [21, '1700', 5, false]];
+// returns null if the answer is complete, otherwise a short reason (a garbled or truncated answer must never be processed:
+// missing fields would be written as 'undefined' and terminate the adapter)
+function check1800(lines) {
+  for (const [idx, prefix, count, numeric] of SPEC_1800) {
+    const f = String(lines[idx]).split(';');
+    if (f[0] !== prefix) return 'Zeile ' + idx + ' beginnt nicht mit ' + prefix;
+    if (f.length < count) return 'Zeile ' + idx + ' (' + prefix + ') hat nur ' + f.length + ' statt ' + count + ' Felder';
+    if (numeric) {
+      for (let k = 1; k < count; k++) {
+        if (f[k].trim() === '' || !isFinite(Number(f[k]))) return 'Zeile ' + idx + ' (' + prefix + '), Feld ' + k + ' ist keine Zahl';
+      }
+    }
+  }
+  return null;
+}
+
+// a value that the database refuses must never terminate the adapter (setState returns a rejected promise)
+const setStateWarned = {};
+function warnSetState(id, e) {
+  const now = Date.now();
+  if (setStateWarned[id] && now - setStateWarned[id] < 15 * 60 * 1000) return;
+  setStateWarned[id] = now;
+  adapter.log.warn('Wert für ' + id + ' konnte nicht gesetzt werden: ' + (e && e.message ? e.message : e));
+}
+function protectSetState() {
+  const original = adapter.setState;
+  adapter.setState = function (id) {
+    let result;
+    try {
+      result = original.apply(adapter, arguments);
+    } catch (e) {
+      warnSetState(id, e);
+      return undefined;
+    }
+    if (result && typeof result.catch === 'function') result.catch(e => warnSetState(id, e));
+    return result;
+  };
+}
+
 function startAdapter(options) {
   options = options || {};
   Object.assign(options, {
@@ -395,6 +450,7 @@ function startAdapter(options) {
   });
 
   adapter = new utils.Adapter(options);
+  protectSetState();
 
 
   // when adapter shuts down
@@ -574,6 +630,26 @@ function toTenths(value, id) {
   return Math.round(n * 10);
 }
 
+// Only the newest command per data point is written: a command that is still waiting for the connection
+// is dropped as soon as a newer command for the same data point has arrived
+const latestCommand = {};
+let commandCounter = 0;
+function newCommand(id, value) {
+  const tok = {id: id, n: ++commandCounter, value: value, logged: false};
+  latestCommand[id] = tok;
+  return tok;
+}
+function superseded(tok) {
+  if (!tok || latestCommand[tok.id] === tok) return false;
+  if (!tok.logged) {
+    tok.logged = true;
+    const newer = latestCommand[tok.id];
+    adapter.log.info("Steuerbefehl " + tok.id + (tok.value === undefined ? "" : " = " + tok.value) + " verworfen, " +
+      (newer.value === undefined ? "ein neuerer Befehl folgt" : "neuerer Wert " + newer.value + " folgt"));
+  }
+  return true;
+}
+
 // Control commands that are not plain numbers: check everything before anything is sent
 function toMode(value, id) {
   const n = Number(value);
@@ -631,14 +707,14 @@ function controlluxtronik(id, state) {
         adapter.log.debug("Setze Warmwasser-Soll auf: " + state);
         bwretry = 0;
         lastsetbws = tenths;
-        controlbws(tenths);
+        controlbws(tenths, newCommand(id, state));
         break;
 
       case "control.ModusWW": {
         const mode = toMode(state, id);
         if (mode === null) return;
         adapter.log.debug("Setze Modus Warmwasser auf: " + modus[mode]);
-        controlmodusww(mode);
+        controlmodusww(mode, newCommand(id, state));
         break;
       }
 
@@ -646,38 +722,38 @@ function controlluxtronik(id, state) {
         const mode = toMode(state, id);
         if (mode === null) return;
         adapter.log.debug("Setze Modus Heizung auf: " + modus[mode]);
-        controlmodusheizung(mode);
+        controlmodusheizung(mode, newCommand(id, state));
         break;
       }
 
       case "control.NachtAbs":
         adapter.log.debug("Setze Nachtabsenkung auf: " + state + "°C");
-        controlnachtabs(tenths);
+        controlnachtabs(tenths, newCommand(id, state));
         break;
 
       case "control.ParaVHK":
         adapter.log.debug("Setze Parallelverschiebung Heizkurve auf: " + state + "°C");
-        controlparavhk(tenths);
+        controlparavhk(tenths, newCommand(id, state));
         break;
 
       case "control.EndpunktHK":
         adapter.log.debug("Setze Endpunkt Heizkurve auf: " + state + "°C");
-        controlendpunkthk(tenths);
+        controlendpunkthk(tenths, newCommand(id, state));
         break;
 
       case "control.AbwRLs":
         adapter.log.debug("Setze Abweichung Rücklauf SOLL auf: " + state + "°C");
-        controlabwrls(tenths);
+        controlabwrls(tenths, newCommand(id, state));
         break;
 
       case "control.HystBWs":
         adapter.log.debug("Setze Hysterese Brauchwasser auf: " + state + "°C");
-        controlhystbw(tenths);
+        controlhystbw(tenths, newCommand(id, state));
         break;
 
       case "control.HystHKs":
         adapter.log.debug("Setze Hysterese Heizung auf: " + state + "°C");
-        controlhysthk(tenths);
+        controlhysthk(tenths, newCommand(id, state));
         break;
 
       case "control.SchaltzWoBW.senden": {
@@ -697,7 +773,7 @@ function controlluxtronik(id, state) {
             data3201array[2 + 2 * i] = parsed[i][0];
             data3201array[3 + 2 * i] = parsed[i][1];
           }
-          controlSchaltzWoBW(data3201array);
+          controlSchaltzWoBW(data3201array, newCommand(id));
         });
         break;
       }
@@ -728,7 +804,7 @@ function controlluxtronik(id, state) {
           data2701array[6] = t[0];
           data2701array[7] = t[1];
           data2701array[8] = t[2];
-          controlZeit(data2701array);
+          controlZeit(data2701array, newCommand(id));
         });
         break;
       }
@@ -751,12 +827,13 @@ function controlluxtronik(id, state) {
   }
 } //end controlluxtronik
 
-function controlbws(statebws) {
+function controlbws(statebws, tok) {
+  if (superseded(tok)) return;
   if (isBusy()) {
     adapter.log.debug("warte auf " + warteauf);
     checkStaleLock();
     later(function() {
-      controlbws(statebws);
+      controlbws(statebws, tok);
     }, 1000);
     return;
   }
@@ -764,12 +841,13 @@ function controlbws(statebws) {
   callluxtronik3501(statebws);
 } //end controlbws
 
-function controlmodusww(statemodusww) {
+function controlmodusww(statemodusww, tok) {
+  if (superseded(tok)) return;
   if (isBusy()) {
     adapter.log.debug("warte auf " + warteauf);
     checkStaleLock();
     later(function() {
-      controlmodusww(statemodusww);
+      controlmodusww(statemodusww, tok);
     }, 1000);
     return;
   }
@@ -777,12 +855,13 @@ function controlmodusww(statemodusww) {
   callluxtronik3506(statemodusww);
 } //end controlmodusww
 
-function controlmodusheizung(statemodusheizung) {
+function controlmodusheizung(statemodusheizung, tok) {
+  if (superseded(tok)) return;
   if (isBusy()) {
     adapter.log.debug("warte auf " + warteauf);
     checkStaleLock();
     later(function() {
-      controlmodusheizung(statemodusheizung);
+      controlmodusheizung(statemodusheizung, tok);
     }, 1000);
     return;
   }
@@ -790,12 +869,13 @@ function controlmodusheizung(statemodusheizung) {
   callluxtronik3406(statemodusheizung);
 } //end controlmodusheizung
 
-function controlabwrls(stateabwrls) {
+function controlabwrls(stateabwrls, tok) {
+  if (superseded(tok)) return;
   if (isBusy()) {
     adapter.log.debug("warte auf " + warteauf);
     checkStaleLock();
     later(function() {
-      controlabwrls(stateabwrls);
+      controlabwrls(stateabwrls, tok);
     }, 1000);
     return;
   }
@@ -818,12 +898,13 @@ function controlabwrls(stateabwrls) {
   ]);
 } //end controlabwrls
 
-function controlnachtabs(statenachtabs) {
+function controlnachtabs(statenachtabs, tok) {
+  if (superseded(tok)) return;
   if (isBusy()) {
     adapter.log.debug("warte auf " + warteauf);
     checkStaleLock();
     later(function() {
-      controlnachtabs(statenachtabs);
+      controlnachtabs(statenachtabs, tok);
     }, 1000);
     return;
   }
@@ -846,12 +927,13 @@ function controlnachtabs(statenachtabs) {
   ]);
 } //end controlnachtabs
 
-function controlparavhk(stateparavhk) {
+function controlparavhk(stateparavhk, tok) {
+  if (superseded(tok)) return;
   if (isBusy()) {
     adapter.log.debug("warte auf " + warteauf);
     checkStaleLock();
     later(function() {
-      controlparavhk(stateparavhk);
+      controlparavhk(stateparavhk, tok);
     }, 1000);
     return;
   }
@@ -874,12 +956,13 @@ function controlparavhk(stateparavhk) {
   ]);
 } //end controlparavhk
 
-function controlendpunkthk(stateendpunkthk) {
+function controlendpunkthk(stateendpunkthk, tok) {
+  if (superseded(tok)) return;
   if (isBusy()) {
     adapter.log.debug("warte auf " + warteauf);
     checkStaleLock();
     later(function() {
-      controlendpunkthk(stateendpunkthk);
+      controlendpunkthk(stateendpunkthk, tok);
     }, 1000);
     return;
   }
@@ -904,12 +987,13 @@ function controlendpunkthk(stateendpunkthk) {
 
 
 
-function controlhystbw(statehystbw) {
+function controlhystbw(statehystbw, tok) {
+  if (superseded(tok)) return;
   if (isBusy()) {
     adapter.log.debug("warte auf " + warteauf);
     checkStaleLock();
     later(function() {
-      controlhystbw(statehystbw);
+      controlhystbw(statehystbw, tok);
     }, 1000);
     return;
   }
@@ -932,12 +1016,13 @@ function controlhystbw(statehystbw) {
   ]);
 } //end controlhystbw
 
-function controlhysthk(statehysthk) {
+function controlhysthk(statehysthk, tok) {
+  if (superseded(tok)) return;
   if (isBusy()) {
     adapter.log.debug("warte auf " + warteauf);
     checkStaleLock();
     later(function() {
-      controlhysthk(statehysthk);
+      controlhysthk(statehysthk, tok);
     }, 1000);
     return;
   }
@@ -960,12 +1045,13 @@ function controlhysthk(statehysthk) {
   ]);
 } //end controlhysthk
 
-function controlSchaltzWoBW(data3201array) {
+function controlSchaltzWoBW(data3201array, tok) {
+  if (superseded(tok)) return;
   if (isBusy()) {
     adapter.log.debug("warte auf " + warteauf);
     checkStaleLock();
     later(function() {
-      controlSchaltzWoBW(data3201array);
+      controlSchaltzWoBW(data3201array, tok);
     }, 1000);
     return;
   }
@@ -974,12 +1060,13 @@ function controlSchaltzWoBW(data3201array) {
   callluxtronik3201(data3201array);
 } //end controlSchaltzWoBW
 
-function controlZeit(data2701array) {
+function controlZeit(data2701array, tok) {
+  if (superseded(tok)) return;
   if (isBusy()) {
     adapter.log.debug("warte auf " + warteauf);
     checkStaleLock();
     later(function() {
-      controlZeit(data2701array);
+      controlZeit(data2701array, tok);
     }, 1000);
     return;
   }
@@ -1095,7 +1182,7 @@ function callluxtronik1800() {
 
   client.on('data', function(data) {
     datastring += data;
-    if (datastring.includes("1800;8", 10) === true) {
+    if (answer1800Complete(datastring)) {
       client.destroy();
     }
   });
@@ -1106,10 +1193,11 @@ function callluxtronik1800() {
     adapter.log.debug("Anzahl Elemente Datenset: " + datastring.length);
     try {
       if (datastring.length > 500) {
-        data1800array = datastring.split('\r\n');
+        data1800array = alignLines1800(datastring.split('\r\n'));
         adapter.log.debug("Datensatz 1800: " + data1800array);
         adapter.log.debug("Anzahl Elemente data1800array: " + data1800array.length);
-        if (data1800array.length > 21) {
+        const problem1800 = data1800array.length > 21 ? check1800(data1800array) : 'nur ' + data1800array.length + ' Zeilen';
+        if (problem1800 === null) {
 
           temperaturen = data1800array[2].split(';'); //1100
           adapter.setState("temperaturen.AUT", temperaturen[6] / 10, true);
@@ -1119,7 +1207,7 @@ function callluxtronik1800() {
           adapter.setState("temperaturen.HG", temperaturen[5] / 10, true);
           adapter.setState("temperaturen.BWi", temperaturen[7] / 10, true);
           adapter.setState("temperaturen.BWs", temperaturen[8] / 10, true);
-          if (pollfunction == true) {
+          if (pollfunction == true && temperaturen[8] / 10 >= CONTROL_LIMITS["control.BWs"].min && temperaturen[8] / 10 <= CONTROL_LIMITS["control.BWs"].max) {
             adapter.setState("control.BWs", temperaturen[8] / 10, true);
           }
           adapter.setState("temperaturen.WQe", temperaturen[9] / 10, true);
@@ -1224,7 +1312,7 @@ function callluxtronik1800() {
           commFailures = 0;
           setConnected(true);
         } else {
-          adapter.log.debug("Datenarray1800 unvollständig, keine Werte gesetzt");
+          commWarn("Antwort 1800 unvollständig (" + problem1800 + "), keine Werte gesetzt");
           data1800error++;
         }
       } else {
