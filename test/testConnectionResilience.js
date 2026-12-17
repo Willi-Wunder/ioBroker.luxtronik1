@@ -21,7 +21,10 @@ class FakeAdapter extends EventEmitter {
         const noop = () => {};
         this.log = { debug: noop, info: m => record.infos.push(m), warn: m => record.warnings.push(m), error: m => record.errors.push(m) };
     }
-    setState(id, val) { record.states[id] = val; if (id === 'info.connection') record.conn.push(val); }
+    setState(id, val) {
+        if (val === undefined || (record.rejectIds && record.rejectIds.includes(id))) return Promise.reject(new Error('undefined is not a valid state value')); // like js-controller
+        record.states[id] = val; if (id === 'info.connection') record.conn.push(val);
+    }
     setStateChanged(id, val) { this.setState(id, val); }
     setObjectNotExists(id, obj, cb) { record.created[id] = obj; if (cb) cb(); }
     subscribeStates() {}
@@ -77,8 +80,8 @@ function protocolConverter(answerReads) {
     return new Promise(resolve => srv.listen(0, '127.0.0.1', () => resolve({ srv, stat, conns, port: srv.address().port })));
 }
 
-// real answer of a Luxtronik 1 to '1800' (captured with netcat)
-const REPLY_1800 = ['1800;8', '1100;12;252;251;261;234;96;405;470;128;134;750;0;0', '1200;6;0;1;0;1;1;0', '1300;13;0;0;1;1;0;1;0;0;0;0;0;0;0',
+// answer of a Luxtronik 1 to '1800' (the first line is the echo of the request)
+const REPLY_1800 = ['1800', '1800;8', '1100;12;252;251;261;234;96;405;470;128;134;750;0;0', '1200;6;0;1;0;1;1;0', '1300;13;0;0;1;1;0;1;0;0;0;0;0;0;0',
     '1400;29;0;0;0;0;0;0;0;0;0;0;0;0;0;0;0;1;31;23;0;0;0;0;7;48;0;0;0;0;0;0', '1450;9;117887176;91192;1292;0;0;0;4610766;0;117887176', '1500;5',
     '1500;1500;6;718;28;6;26;12;10', '1500;1501;6;718;28;6;26;17;5', '1500;1502;6;718;30;7;26;14;7', '1500;1503;6;718;4;8;26;14;22',
     '1500;1504;6;718;15;8;26;14;53', '1500;5', '1600;5', '1600;1600;6;010;11;11;26;15;30', '1600;1601;6;010;11;11;26;16;19',
@@ -328,6 +331,53 @@ describe('connection resilience', function () {
         await unload(a);
     });
 
+    it('only the newest command per data point is written: waiting older commands are dropped', async function () {
+        this.timeout(90000);
+        conv = await protocolConverter(true);
+        const a = startAdapter({ host: '127.0.0.1', port: conv.port, pollInterval: 600000, socketTimeout: 3000 });
+        const emit = (id, v) => a.emit('stateChange', 'luxtronik1.0.control.' + id, { val: v, ack: false });
+        emit('ModusWW', 1); // starts at once and keeps the connection busy
+        emit('HystBWs', 5); emit('HystBWs', 6); emit('HystBWs', 7); // 5 and 6 are overtaken while waiting
+        assert.ok(await waitFor(() => conv.conns.filter(c => c.lines[0] === '2101').length >= 1 && conv.conns.some(c => c.lines.includes('999') && c.lines[0] === '2101'), 60000), 'newest value is written');
+        await sleep(2500);
+        const writes = conv.conns.filter(c => c.lines[0] === '2101');
+        assert.strictEqual(writes.length, 1, 'only one write, got ' + JSON.stringify(writes.map(w => w.lines[1])));
+        assert.strictEqual(writes[0].lines[1], '2101;16;500;20;50;50;-20;100;650;70;500;350;-200;-210;1300;20;-200;580', 'hot water hysteresis 7');
+        assert.strictEqual(conv.conns.filter(c => c.lines[0] === '3506').length, 1, 'the running command was finished');
+        assert.strictEqual(record.infos.filter(m => m.includes('verworfen')).length, 2, 'dropped commands are logged: ' + JSON.stringify(record.infos));
+        assert.ok(record.infos.some(m => m.includes('control.HystBWs = 5 verworfen, neuerer Wert 7 folgt')), JSON.stringify(record.infos));
+        assert.strictEqual(conv.stat.max, 1, 'never two connections at once');
+        await unload(a);
+    });
+
+    it('an invalid value does not replace a waiting valid command', async function () {
+        this.timeout(90000);
+        conv = await protocolConverter(true);
+        const a = startAdapter({ host: '127.0.0.1', port: conv.port, pollInterval: 600000, socketTimeout: 3000 });
+        const emit = (id, v) => a.emit('stateChange', 'luxtronik1.0.control.' + id, { val: v, ack: false });
+        emit('ModusWW', 1);
+        emit('HystBWs', 4); emit('HystBWs', 99);
+        assert.strictEqual(record.warnings.filter(w => w.includes('Ungültiger Wert')).length, 1, 'invalid value is rejected');
+        assert.ok(await waitFor(() => conv.conns.some(c => c.lines[0] === '2101' && c.lines.includes('999')), 60000), 'valid value is written');
+        const writes = conv.conns.filter(c => c.lines[0] === '2101');
+        assert.strictEqual(writes.length, 1);
+        assert.strictEqual(writes[0].lines[1], '2101;16;500;20;50;50;-20;100;650;40;500;350;-200;-210;1300;20;-200;580', 'hot water hysteresis 4');
+        assert.ok(!record.infos.some(m => m.includes('verworfen')), 'nothing was dropped');
+        await unload(a);
+    });
+
+    it('commands for different data points do not drop each other', async function () {
+        this.timeout(120000);
+        conv = await protocolConverter(true);
+        const a = startAdapter({ host: '127.0.0.1', port: conv.port, pollInterval: 600000, socketTimeout: 3000 });
+        const emit = (id, v) => a.emit('stateChange', 'luxtronik1.0.control.' + id, { val: v, ack: false });
+        emit('ModusWW', 1); emit('HystBWs', 4); emit('HystHKs', 1); emit('ModusHeizung', 2);
+        assert.ok(await waitFor(() => conv.conns.filter(c => c.lines[0] === '2101').length >= 2 && conv.conns.some(c => c.lines[0] === '3406') && conv.conns.some(c => c.lines[0] === '3506'), 100000), 'all four commands are written, got ' + JSON.stringify(conv.conns.map(c => c.lines[0])));
+        assert.ok(!record.infos.some(m => m.includes('verworfen')), 'nothing was dropped');
+        assert.strictEqual(conv.stat.max, 1, 'never two connections at once');
+        await unload(a);
+    });
+
     it('hot water target: whole degrees 30-65 only', async function () {
         this.timeout(60000);
         conv = await protocolConverter(true);
@@ -453,6 +503,110 @@ describe('connection resilience', function () {
         assert.ok(await waitFor(() => writes() >= 2, 60000), 'the value is written again, writes: ' + writes() + ' infos: ' + JSON.stringify(record.infos));
         assert.ok(record.infos.some(m => m.includes('nicht bestätigt')), 'the user can see why: ' + JSON.stringify(record.infos));
         assert.strictEqual(conv.stat.max, 1, 'never two connections at once');
+        await unload(a);
+    });
+
+    // answer of 1800 with a garbled/truncated line, like the controller sends it while it is starting up
+    function mockGarbled(lineIndex, replacement) {
+        const lines = REPLY_1800.split('\r\n');
+        lines[lineIndex] = replacement;
+        const reply = lines.join('\r\n');
+        return mockConverter(sock => {
+            let buf = '';
+            sock.on('data', d => {
+                buf += d;
+                if (/1800\r?\n/.test(buf)) { buf = ''; sock.write(reply); }
+            });
+        });
+    }
+
+    it('truncated 1800 answer (too few fields) is rejected: no crash, no values, connection not reported as OK', async function () {
+        this.timeout(30000);
+        let rejected = 0;
+        const onRej = () => rejected++;
+        process.on('unhandledRejection', onRej);
+        conv = await mockGarbled(6, '1450;9;117887176;91192'); // operating hours line cut off
+        const a = startAdapter({ host: '127.0.0.1', port: conv.port, pollInterval: 10000, socketTimeout: 500 });
+        assert.ok(await waitFor(() => record.warnings.some(w => w.includes('Antwort 1800 unvollständig')), 15000), 'warning names the reason; warnings: ' + JSON.stringify(record.warnings));
+        await sleep(500);
+        process.removeListener('unhandledRejection', onRej);
+        assert.strictEqual(rejected, 0, 'no unhandled rejection');
+        assert.ok(!('temperaturen.VL' in record.states), 'no value of the broken data set is written');
+        assert.ok(!record.conn.includes(true), 'info.connection must not turn true: ' + JSON.stringify(record.conn));
+        assert.ok(record.warnings.some(w => w.includes('hat nur 4 statt 11 Felder')), 'reason is readable: ' + JSON.stringify(record.warnings));
+        await unload(a);
+    });
+
+    it('1800 answer with garbage instead of numbers is rejected', async function () {
+        this.timeout(30000);
+        conv = await mockGarbled(2, '1100;12;252;251;26#;234;96;405;470;128;134;750;0;0');
+        const a = startAdapter({ host: '127.0.0.1', port: conv.port, pollInterval: 10000, socketTimeout: 500 });
+        assert.ok(await waitFor(() => record.warnings.some(w => w.includes('ist keine Zahl')), 15000), 'warnings: ' + JSON.stringify(record.warnings));
+        assert.ok(!('temperaturen.VL' in record.states));
+        await unload(a);
+    });
+
+    it('a complete 1800 answer is still processed (guard against a too strict check)', async function () {
+        this.timeout(30000);
+        conv = await converter1800(1000);
+        const a = startAdapter({ host: '127.0.0.1', port: conv.port, pollInterval: 10000, socketTimeout: 500 });
+        assert.ok(await waitFor(() => record.conn.includes(true), 10000), 'connection turns true');
+        assert.strictEqual(record.states['temperaturen.VL'], 25.2);
+        assert.strictEqual(record.states['betriebsstunden.Imp1'], '91192');
+        await unload(a);
+    });
+
+    it('a value refused by the database does not terminate the adapter', async function () {
+        this.timeout(30000);
+        let rejected = 0;
+        const onRej = () => rejected++;
+        process.on('unhandledRejection', onRej);
+        conv = await converter1800(1000);
+        const a = startAdapter({ host: '127.0.0.1', port: conv.port, pollInterval: 10000, socketTimeout: 500 });
+        record.rejectIds = ['status.WPtyp'];
+        assert.ok(await waitFor(() => record.warnings.some(w => w.includes('status.WPtyp konnte nicht gesetzt werden')), 10000), 'warning; warnings: ' + JSON.stringify(record.warnings));
+        await sleep(300);
+        process.removeListener('unhandledRejection', onRej);
+        assert.strictEqual(rejected, 0, 'no unhandled rejection');
+        assert.ok(record.conn.includes(true), 'the other values are still processed');
+        await unload(a);
+    });
+
+    // like the real controller after a restart: start-up messages in front of the echo, or the rest of an earlier answer
+    function mockNoisy(prefix, splitAfter, delay) {
+        const reply = prefix + REPLY_1800;
+        const cut = reply.indexOf(splitAfter) + splitAfter.length;
+        return mockConverter(sock => {
+            let buf = '';
+            sock.on('data', d => {
+                buf += d;
+                if (/1800\r?\n/.test(buf)) {
+                    buf = '';
+                    sock.write(reply.slice(0, cut));
+                    setTimeout(() => { if (!sock.destroyed) sock.write(reply.slice(cut)); }, delay);
+                }
+            });
+        });
+    }
+
+    it('start-up messages of the controller in front of the answer: the closing line of the echo does not end the request early', async function () {
+        this.timeout(30000);
+        const boot = 'Reading digital inputs ...OK\r\nSystem OK - starting program\r\nProgram is running\r\nAIT-Diagnose\r\n';
+        conv = await mockNoisy(boot, '1100;12;252;251;26', 400); // the answer arrives in two parts, the first ends inside the 1100 line
+        const a = startAdapter({ host: '127.0.0.1', port: conv.port, pollInterval: 10000, socketTimeout: 3000 });
+        assert.ok(await waitFor(() => record.conn.includes(true), 10000), 'complete answer is processed; warnings: ' + JSON.stringify(record.warnings));
+        assert.strictEqual(record.states['temperaturen.VL'], 25.2);
+        assert.strictEqual(record.states['betriebsstunden.Imp1'], '91192');
+        assert.ok(!record.warnings.some(w => w.includes('unvollständig')), 'no warning: ' + JSON.stringify(record.warnings));
+        await unload(a);
+    });
+
+    it('rest of an earlier answer in front of the echo is ignored', async function () {
+        this.timeout(30000);
+        conv = await mockNoisy('3;275;192;21;396;470;58;67;750;0;0\r\n1200;6;0;1;0;1;1;0\r\n', '1800;8\r\n1100', 0);
+        const a = startAdapter({ host: '127.0.0.1', port: conv.port, pollInterval: 10000, socketTimeout: 3000 });
+        assert.ok(await waitFor(() => record.conn.includes(true), 10000), 'complete answer is processed; warnings: ' + JSON.stringify(record.warnings));
+        assert.strictEqual(record.states['temperaturen.VL'], 25.2);
         await unload(a);
     });
 
